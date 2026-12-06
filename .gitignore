@@ -9,8 +9,9 @@ __pycache__/
 .browser-profile-*/
 
 # ---------- 本地数据与运行历史 ----------
-# douyin_data/ 已入库（收藏库、喜欢库、封面、原始响应）；
-# 只有 .browser-profile/ 登录态留在外面。
+# douyin_data/ 是个人数据目录（收藏/喜欢/封面/播放记录/登录态），本仓库（公开）一律不入库；
+# .browser-profile/ 登录态同样留在外面。
+douyin_data/
 history/
 shots/
 _shots/
