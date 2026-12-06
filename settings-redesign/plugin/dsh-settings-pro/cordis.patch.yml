@@ -1,0 +1,4 @@
+# 把设置面板重构层插进这个 profile 的浏览器插件名单
+- insert:
+    - id: ui-settings-pro
+      name: 'dsh-settings-pro'

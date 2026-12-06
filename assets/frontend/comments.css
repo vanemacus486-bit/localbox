@@ -1,0 +1,16 @@
+/* Scoped to the player's existing scrollable sidebar, including legacy shells. */
+#plcomments {min-width:0}
+#plcomments [hidden] {display:none !important}
+#commentsToggle {width:100%;text-align:left;font:inherit;font-weight:600}
+#commentsToggle::after {content:' ＋';float:right}
+#commentsToggle[aria-expanded="true"]::after {content:' −'}
+#commentsPanel {padding-top:10px;min-width:0}
+#plcomments .comment {padding:12px 0;border-bottom:1px solid var(--line,#5555);min-width:0}
+#plcomments .comment-author {font-size:12px;font-weight:600;overflow-wrap:anywhere}
+#plcomments .comment-text {font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;margin:5px 0}
+#plcomments .comment-meta,#plcomments .comments-status {font-size:11px;line-height:1.6;opacity:.7;overflow-wrap:anywhere}
+#plcomments button {max-width:100%;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+#plcomments button:disabled {opacity:.55;cursor:wait}
+#plcomments .comment-replies {margin:6px 0 0 8px;padding-left:10px;border-left:1px solid var(--line,#5555)}
+#plcomments .comment-reply-toggle {margin-top:6px;font-size:11px}
+#plcomments .comments-status:empty {display:none}

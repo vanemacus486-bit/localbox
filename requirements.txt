@@ -1,0 +1,10 @@
+# Bridge 运行时依赖（Python 3.14 是旧机实测版本，3.12+ 应也可用）
+#
+# 直接依赖：
+curl_cffi>=0.16,<0.17      # douyin_fav_http / douyin_lib 抓取与封面下载
+playwright>=1.64,<2         # douyin_session（系统 Edge，不需要 playwright install）
+ecdsa>=0.19,<0.20           # douyin_signer/utils/bd_ticket.py
+cryptography>=50,<51        # douyin_signer/utils/{dtrait,fingerprint}.py
+#
+# 间接依赖（上面的包会自己拉，这里列出来便于核对版本）：
+#   certifi, cffi, greenlet, pycparser, pyee, six, typing_extensions

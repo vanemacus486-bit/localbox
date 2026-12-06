@@ -1,0 +1,94 @@
+# ---------- 依赖与缓存 ----------
+venv/
+__pycache__/
+*.py[cod]
+.reasonix/
+
+# ---------- 登录态（含 cookie，绝不入库） ----------
+.browser-profile/
+.browser-profile-*/
+
+# ---------- 本地数据与运行历史 ----------
+# douyin_data/ 已入库（收藏库、喜欢库、封面、原始响应）；
+# 只有 .browser-profile/ 登录态留在外面。
+history/
+shots/
+_shots/
+_runs/
+_diag/
+/diagnostics/
+_probe*
+_repro*
+_verify*
+/proto/*.bak
+/douyin_data/*.bak-*
+*.log
+
+# ---------- 脚本生成的中间产物 ----------
+# JavaScript syntax checks now use unique, self-cleaning subdirectories of /_runs/.
+# Preserve ignore rules for old root intermediates; no existing outputs are removed.
+_bridge_script_check.js
+scratch_js.js
+# Future generated pages only: existing tracked pages stay tracked.
+/douyin_data/Bridge.html
+
+# ---------- 系统 ----------
+Thumbs.db
+desktop.ini
+
+# ---------- 桌面应用生成物与独立浏览资料 ----------
+Bridge.exe
+Bridge.exe.config
+desktop/packages/
+desktop/runtime/
+desktop/profile/
+desktop/smoke-profile-*/
+desktop/smoke-result.json
+desktop/smoke-actions.jsonl
+desktop/smoke.png
+desktop/*.log
+.alma-snapshots
+
+# Credentials and local resolver capability (legacy copies remain private).
+/douyin_data/*_http_template.json
+/douyin_data/.private/
+/douyin_data/bridge-auth.js
+/douyin_data/bridge-auth.*.tmp
+
+# Account identities, staged login sessions, and generated capability scripts.
+/.bridge-accounts.json
+/.bridge-accounts.json.*.tmp
+/.bridge-account-task.json
+/.bridge-account-task.json.*.tmp
+/.bridge-operation.lock
+/.bridge-profile-transaction.json
+/.bridge-profile-transaction.json.*.tmp
+/accounts/
+.login-profile/
+.login-profile-*/
+.browser-profile.saved-*/
+**/douyin_data/bridge-account.js
+**/douyin_data/.bridge-page-cache.json
+**/douyin_data/.bridge-page-cache.json.*.tmp
+**/douyin_data/bridge-account.js.*.tmp
+**/douyin_data/login-result.json
+**/douyin_data/login-error.json
+**/douyin_data/login-progress.json
+**/douyin_data/account-sync.json
+**/douyin_data/account-session.json
+**/douyin_data/account-session.json.*.tmp
+**/douyin_data/account-sync-runs/
+**/douyin_data/.private/
+Bridge.*.exe
+Bridge.*.exe.config
+
+# Derived indices and account-scoped preferences created by local services.
+**/douyin_data/.library-index.sqlite3*
+**/douyin_data/playback-state.json
+**/douyin_data/.playback-*.tmp
+**/douyin_data/maintenance-health.json
+**/douyin_data/progress.json
+**/douyin_data/.progress-*.tmp
+**/douyin_data/.bridge-ledger.lock
+/.bridge-maintenance.json
+/.bridge-maintenance.json.*.tmp

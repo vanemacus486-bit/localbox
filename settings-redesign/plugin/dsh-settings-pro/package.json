@@ -1,0 +1,29 @@
+{
+  "name": "dsh-settings-pro",
+  "version": "0.1.0",
+  "private": true,
+  "description": "重做 DSH Web 的设置面板：全宽顶栏（搜索 / 展开 / 关闭 Esc）、分组导航、卡片式内容，浅色深色都跟主题走。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": {
+      "default": "./index.js"
+    },
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "license": "MIT"
+}

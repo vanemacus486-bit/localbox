@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>DSH 设置重构 · 预览</title>
+<link rel="stylesheet" href="./build/tokens.css" />
+<link rel="stylesheet" href="./build/original-settings.css" />
+<link rel="stylesheet" href="./core/dsp.css" />
+<style>
+  /* 仅预览页用的壳层：模拟 DSH 主界面底色，让面板有个背景可压 */
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--dsw-alias-bg-base);
+    font-family: var(--dsh-font-family-text-default, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    color: var(--dsw-alias-label-primary);
+  }
+  .mock-app {
+    position: fixed; inset: 0;
+    display: grid; grid-template-columns: 248px 1fr;
+    opacity: .55; pointer-events: none;
+  }
+  .mock-side { border-right: 1px solid var(--dsw-alias-border-l1); padding: 16px 12px; }
+  .mock-side div { height: 30px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover); margin-bottom: 8px; }
+  .mock-main { padding: 48px 56px; }
+  .mock-main h1 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
+  .mock-main p { font-size: 13px; color: var(--dsw-alias-label-tertiary); margin: 0 0 24px; }
+
+  /* 预览控制条 */
+  .probe {
+    position: fixed; bottom: 14px; right: 16px; z-index: 3000;
+    display: flex; gap: 6px; align-items: center;
+    padding: 6px; border-radius: 10px;
+    background: var(--dsw-alias-bg-layer-2);
+    border: 1px solid var(--dsw-alias-border-l2);
+    box-shadow: 0 6px 24px -12px rgba(0,0,0,.3);
+    font-size: 12px;
+  }
+  .probe button {
+    border: 1px solid var(--dsw-alias-border-l2); background: transparent; color: inherit;
+    border-radius: 7px; padding: 4px 9px; font: inherit; cursor: pointer;
+  }
+  .probe button[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active); }
+
+  /* 模拟 DSH 各分区页面的行样式（真实页面由各自插件渲染，这里只求近似） */
+  .row { padding: 16px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+  .row:last-child { border-bottom: none; }
+  .row-top { display: flex; align-items: center; gap: 16px; }
+  .row-label { font-size: 14px; line-height: 22px; flex: 1 1 auto; }
+  .row-desc { margin-top: 4px; font-size: 12.5px; line-height: 1.6; color: var(--dsw-alias-label-tertiary); }
+  .sw { width: 34px; height: 20px; border-radius: 999px; background: var(--dsw-alias-interactive-bg-active); position: relative; flex: none; }
+  .sw[data-on="1"] { background: var(--dsw-alias-state-business-primary); }
+  .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: left .16s; }
+  .sw[data-on="1"]::after { left: 16px; }
+  .ghost { border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; padding: 4px 10px; font-size: 12.5px; color: var(--dsw-alias-label-secondary); background: transparent; }
+</style>
+</head>
+<body>
+  <div class="mock-app" aria-hidden="true">
+    <div class="mock-side"><div></div><div></div><div></div><div style="width:70%"></div><div></div></div>
+    <div class="mock-main">
+      <h1>CallLens / 新会话</h1>
+      <p>设置面板覆盖在主界面之上，这一层只用来检验遮罩与层级。</p>
+    </div>
+  </div>
+
+  <div class="probe">
+    <button data-theme="light" aria-pressed="true">浅色</button>
+    <button data-theme="dark" aria-pressed="false">深色</button>
+  </div>
+
+  <!-- ===== 以下 DOM 结构模仿 dsh-client-ui-settings-general 渲染结果 ===== -->
+  <div class="AnXs9G_overlay" role="presentation">
+    <div class="AnXs9G_mask" aria-hidden="true"></div>
+    <div class="AnXs9G_panel" role="dialog" aria-modal="true" aria-labelledby="mock-title" tabindex="-1">
+      <nav class="AnXs9G_nav">
+        <div class="AnXs9G_navTitle" id="mock-title">设置</div>
+        <div class="AnXs9G_navList">
+          <button type="button" class="AnXs9G_navCell AnXs9G_active">
+            <svg class="AnXs9G_navIcon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v2M8 12.4v2M1.6 8h2M12.4 8h2M3.5 3.5l1.4 1.4M11.1 11.1l1.4 1.4M12.5 3.5l-1.4 1.4M4.9 11.1l-1.4 1.4"/></svg>
+            <span class="AnXs9G_navLabel">通用设置</span>
+          </button>
+          <button type="button" class="AnXs9G_navCell">
+            <svg class="AnXs9G_navIcon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="5.4" r="2.6"/><path d="M2.8 13.4c.9-2.4 2.8-3.6 5.2-3.6s4.3 1.2 5.2 3.6"/></svg>
+            <span class="AnXs9G_navLabel">Agent 预设</span>
+          </button>
+          <button type="button" class="AnXs9G_navCell">
+            <svg class="AnXs9G_navIcon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4.2h10M3 8h10M3 11.8h6"/></svg>
+            <span class="AnXs9G_navLabel">模型</span>
+          </button>
+          <button type="button" class="AnXs9G_navCell">
+            <svg class="AnXs9G_navIcon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.6" y="2.6" width="4.6" height="4.6" rx="1.2"/><rect x="8.8" y="2.6" width="4.6" height="4.6" rx="1.2"/><rect x="2.6" y="8.8" width="4.6" height="4.6" rx="1.2"/><rect x="8.8" y="8.8" width="4.6" height="4.6" rx="1.2"/></svg>
+            <span class="AnXs9G_navLabel">内置插件</span>
+          </button>
+          <button type="button" class="AnXs9G_navCell">
+            <svg class="AnXs9G_navIcon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="6" r="2.4"/><path d="M3.4 13.2c.7-2.1 2.4-3.2 4.6-3.2s3.9 1.1 4.6 3.2"/></svg>
+            <span class="AnXs9G_navLabel">账号</span>
+          </button>
+        </div>
+      </nav>
+      <div class="AnXs9G_content">
+        <div class="AnXs9G_header">
+          <div class="AnXs9G_actions">
+            <button type="button" class="ghost">打开配置文件</button>
+          </div>
+          <button type="button" class="AnXs9G_close">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            <span class="AnXs9G_hiddenLabel">关闭</span>
+          </button>
+        </div>
+        <div class="AnXs9G_options">
+          <div class="RmVo8q_section">
+            <div class="row">
+              <div class="row-top">
+                <div class="row-label">显示代码工作视图</div>
+                <div class="sw" data-on="1"></div>
+              </div>
+              <div class="row-desc">开启后，显示轨迹、本轮代码差异，可选择完整的 Agent 预设切换。</div>
+            </div>
+            <div class="row">
+              <div class="row-top">
+                <div class="row-label">当前版本：0.2.1-rc.5</div>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-top">
+                <div class="row-label">设置文档</div>
+                <button type="button" class="ghost">打开 settings 配置</button>
+              </div>
+              <div class="row-desc">直接编辑 Host 侧的设置文档，保存后当前会话立即生效。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./core/dsp-decorate.js"></script>
+  <script>
+    // 主题切换：DSH 用 body[data-ds-dark-theme] 标记深色
+    const buttons = document.querySelectorAll(".probe button");
+    function setTheme(name) {
+      if (name === "dark") document.body.setAttribute("data-ds-dark-theme", "");
+      else document.body.removeAttribute("data-ds-dark-theme");
+      buttons.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.theme === name)));
+    }
+    buttons.forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.theme)));
+    const want = new URLSearchParams(location.search).get("theme");
+    setTheme(want === "dark" ? "dark" : "light");
+
+    // 模拟分区切换：换掉 options 里的分区节点，装饰层应自愈
+    const panel = document.querySelector('[role="dialog"]');
+    const options = panel.querySelector(".AnXs9G_options");
+    const PAGES = {
+      "通用设置": () => cardRows([
+        ["显示代码工作视图", "开启后，显示轨迹、本轮代码差异，可选择完整的 Agent 预设切换。", true],
+        ["当前版本：0.2.1-rc.5", "", null],
+      ]),
+      "Agent 预设": () => cardRows([
+        ["标准模式", "默认预设，按任务风险自动决定验证程度。", true],
+        ["精简模式", "只保留读写与命令，不加载检索类插件。", false],
+      ]),
+      "模型": () => cardRows([
+        ["deepseek-flash", "官方通道 · 思考强度 high · 上下文 128K。", true],
+        ["claude-opus-5-5", "自定义通道 · 通过 openai-completions 协议接入。", false],
+      ]),
+      "内置插件": () => cardRows([
+        ["终端", "命令超时与单流输出上限。", true],
+        ["计划模式", "先出计划，批准后再写入。", false],
+      ]),
+      "账号": () => cardRows([["DeepSeek 账号", "当前未登录，登录后可同步订阅与用量。", false]]),
+    };
+    function cardRows(rows) {
+      const wrap = document.createElement("div");
+      wrap.className = "RmVo8q_section";
+      for (const [label, desc, toggle] of rows) {
+        const row = document.createElement("div");
+        row.className = "row";
+        const top = document.createElement("div");
+        top.className = "row-top";
+        const l = document.createElement("div");
+        l.className = "row-label";
+        l.textContent = label;
+        top.appendChild(l);
+        if (toggle !== null) {
+          const sw = document.createElement("div");
+          sw.className = "sw";
+          sw.dataset.on = toggle ? "1" : "0";
+          top.appendChild(sw);
+        }
+        row.appendChild(top);
+        if (desc) {
+          const d = document.createElement("div");
+          d.className = "row-desc";
+          d.textContent = desc;
+          row.appendChild(d);
+        }
+        wrap.appendChild(row);
+      }
+      return wrap;
+    }
+    panel.querySelectorAll(".AnXs9G_navCell").forEach((cell) => {
+      cell.addEventListener("click", () => {
+        panel.querySelectorAll(".AnXs9G_navCell").forEach((c) => c.classList.remove("AnXs9G_active"));
+        cell.classList.add("AnXs9G_active");
+        const label = cell.querySelector(".AnXs9G_navLabel").textContent.trim();
+        const build = PAGES[label] || PAGES["通用设置"];
+        // 只换分区节点，卡片外壳由装饰层自愈
+        options.querySelectorAll(":scope > :not(.dsp-card)").forEach((n) => n.remove());
+        const body = options.querySelector(".dsp-card-body");
+        if (body) body.replaceChildren(build());
+      });
+    });
+  </script>
+</body>
+</html>
+

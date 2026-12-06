@@ -1,0 +1,473 @@
+/* ============================================================================
+   DSH 设置面板重构样式（dsp = DSH Settings Pro）
+   参考图：Reasonix STUDIO 设置面板
+     · 全宽顶栏：标题 + 搜索设置 + 展开 + 关闭 Esc
+     · 左侧分组导航（本轮执行 / 扩展 / 这台机器）
+     · 右侧卡片式内容：卡片标题 + 说明 + 选项 + 作用域脚注
+   规则：
+     · 只用 --dsw-alias-* / --dsw-radius-* 令牌，浅色深色自动跟随
+     · 所有选择器加 body 前缀，保证压过原始模块 CSS（同为单类选择器）
+     · 类名用 [class*="_xxx"] 匹配，抗 hash 前缀变化
+   ========================================================================== */
+
+/* ---------- 尺寸与动效变量 ---------- */
+body {
+  --dsp-rail: 252px;
+  --dsp-head: 64px;
+  --dsp-gap: 16px;
+  --dsp-ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+/* ---------- 遮罩：更深一档 + 轻模糊 ---------- */
+body [class*="_mask"] {
+  backdrop-filter: blur(10px) saturate(1.05);
+  -webkit-backdrop-filter: blur(10px) saturate(1.05);
+}
+
+/* ---------- 面板：两栏网格 + 顶栏跨列 ---------- */
+body [class*="_panel"] {
+  width: 1120px;
+  max-width: calc(100vw - 64px);
+  height: auto;
+  min-height: min(560px, calc(100vh - 96px));
+  max-height: calc(100vh - 96px);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-alias-bg-layer-2);
+  border: 1px solid var(--dsw-alias-border-l1);
+  box-shadow:
+    0 32px 72px -24px color-mix(in srgb, var(--dsw-static-neutral-bluish-1000) 34%, transparent),
+    0 2px 8px -2px color-mix(in srgb, var(--dsw-static-neutral-bluish-1000) 12%, transparent);
+  display: grid;
+  grid-template-columns: var(--dsp-rail) minmax(0, 1fr);
+  grid-template-rows: var(--dsp-head) minmax(0, 1fr);
+  grid-template-areas:
+    "head head"
+    "nav  body";
+  overflow: hidden;
+  transition:
+    width 0.26s var(--dsp-ease),
+    height 0.26s var(--dsp-ease),
+    border-radius 0.26s var(--dsp-ease);
+}
+
+/* 展开态：铺满可视区 */
+body [class*="_panel"].dsp-wide {
+  width: calc(100vw - 48px);
+  height: calc(100vh - 48px);
+  max-width: none;
+  max-height: none;
+}
+
+/* ---------- 顶栏 ---------- */
+body .dsp-head {
+  grid-area: head;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 0 12px 0 20px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+body .dsp-title {
+  flex: none;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  letter-spacing: 0.01em;
+  color: var(--dsw-alias-label-primary);
+}
+
+/* 搜索框 */
+body .dsp-search {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 340px;
+  margin-left: auto;
+}
+
+body .dsp-search-icon {
+  position: absolute;
+  inset-inline-start: 10px;
+  top: 50%;
+  translate: 0 -50%;
+  display: flex;
+  color: var(--dsw-alias-label-tertiary);
+  pointer-events: none;
+}
+
+body .dsp-search input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 34px;
+  padding: 0 12px 0 32px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 70%, transparent);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  outline: none;
+  transition:
+    border-color 0.16s var(--dsp-ease),
+    box-shadow 0.16s var(--dsp-ease),
+    background-color 0.16s var(--dsp-ease);
+}
+
+body .dsp-search input::placeholder {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+body .dsp-search input:hover {
+  border-color: var(--dsw-alias-border-l2);
+}
+
+body .dsp-search input:focus {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 55%, var(--dsw-alias-border-l2));
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent);
+}
+
+/* 顶栏按钮（展开 / 关闭） */
+body .dsp-btn {
+  box-sizing: border-box;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  cursor: pointer;
+  transition:
+    background-color 0.16s var(--dsp-ease),
+    color 0.16s var(--dsp-ease);
+}
+
+body .dsp-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+body .dsp-btn:active {
+  background: var(--dsw-alias-interactive-bg-active);
+}
+
+body .dsp-btn.dsp-on {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+/* 关闭按钮：把原来隐藏的「关闭」文案重新显示，并在后面挂一颗 Esc 键帽 */
+body [class*="_panel"] [class*="_close"] {
+  box-sizing: border-box;
+  flex: none;
+  width: auto;
+  height: 32px;
+  padding: 0 10px;
+  gap: 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  background: transparent;
+  transition:
+    background-color 0.16s var(--dsp-ease),
+    color 0.16s var(--dsp-ease);
+}
+
+body [class*="_panel"] [class*="_close"]:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+body [class*="_panel"] [class*="_close"] > [class*="_hiddenLabel"] {
+  position: static;
+  width: auto;
+  height: auto;
+  clip: auto;
+  overflow: visible;
+  white-space: nowrap;
+}
+
+body .dsp-kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 5px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: 0.02em;
+}
+
+/* 被搬进顶栏的原始 header（只装 settings.action） */
+body .dsp-head [class*="_header"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  flex: none;
+}
+
+body .dsp-head [class*="_actions"] {
+  margin-left: 0;
+  gap: 6px;
+}
+
+/* ---------- 左栏 ---------- */
+body [class*="_panel"] > [class*="_nav"] {
+  grid-area: nav;
+  box-sizing: border-box;
+  width: auto;
+  padding: 6px 12px 18px;
+  gap: 0;
+  border-right: 1px solid var(--dsw-alias-border-l1);
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 原始标题已搬进顶栏，隐藏以免重复 */
+body [class*="_panel"] > [class*="_nav"] > [class*="_navTitle"] {
+  display: none;
+}
+
+body [class*="_panel"] > [class*="_nav"] > [class*="_navList"] {
+  gap: 2px;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+}
+
+/* 分组小标题 */
+body .dsp-group {
+  flex: none;
+  padding: 14px 10px 6px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: 0.06em;
+  user-select: none;
+}
+
+body .dsp-group:first-child {
+  padding-top: 8px;
+}
+
+/* 导航项 */
+body [class*="_panel"] > [class*="_nav"] [class*="_navCell"] {
+  box-sizing: border-box;
+  height: 38px;
+  padding: 0 10px;
+  gap: 10px;
+  border-radius: 10px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 20px;
+  transition:
+    background-color 0.14s var(--dsp-ease),
+    color 0.14s var(--dsp-ease);
+}
+
+body [class*="_panel"] > [class*="_nav"] [class*="_navCell"]:hover {
+  background: var(--dsw-specific-sidebar-nav-item-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+body [class*="_panel"] > [class*="_nav"] [class*="_navCell"][class*="_active"] {
+  background: var(--dsw-specific-sidebar-nav-item-active);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+body [class*="_panel"] > [class*="_nav"] [class*="_navCell"][class*="_active"] [class*="_navIcon"] {
+  color: var(--dsw-alias-label-primary);
+}
+
+body [class*="_panel"] > [class*="_nav"] [class*="_navIcon"] {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  transition: color 0.14s var(--dsp-ease);
+}
+
+body [class*="_panel"] > [class*="_nav"] [class*="_navCell"]:hover [class*="_navIcon"] {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* 搜索过滤后隐藏的项 */
+body [class*="_panel"] [class*="_navCell"][data-dsp-hidden="1"],
+body [class*="_panel"] .dsp-group[data-dsp-hidden="1"] {
+  display: none;
+}
+
+body .dsp-empty {
+  padding: 10px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+/* ---------- 右栏 ---------- */
+body [class*="_panel"] > [class*="_content"] {
+  grid-area: body;
+  min-height: 0;
+  min-width: 0;
+}
+
+body [class*="_panel"] > [class*="_content"] > [class*="_options"] {
+  padding: 20px 24px 24px;
+  scrollbar-width: thin;
+  scroll-behavior: smooth;
+}
+
+/* ---------- 卡片 ---------- */
+body .dsp-card {
+  box-sizing: border-box;
+  padding: 20px 20px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 94%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-static-neutral-bluish-1000) 6%, transparent);
+}
+
+body .dsp-card + .dsp-card {
+  margin-top: var(--dsp-gap);
+}
+
+/* 分区页自己就画了带边框的卡片时（例如「账号与余额」），外壳退成透明，
+   只留标题 / 说明 / 脚注，避免出现卡中卡。 */
+body .dsp-card.dsp-flat {
+  padding: 8px 2px 4px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+body .dsp-card.dsp-flat .dsp-card-body > * > * + * {
+  margin-top: 12px;
+}
+
+body .dsp-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+body .dsp-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  letter-spacing: 0.01em;
+}
+
+/* 卡片右上角状态胶囊 */
+body .dsp-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+body .dsp-card-desc {
+  margin: 8px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+body .dsp-card-body {
+  margin-top: 6px;
+}
+
+/* 卡片里的原始行：去掉最底一条分隔线，让脚注贴着 */
+body .dsp-card-body > :last-child > :last-child {
+  border-bottom: none;
+}
+
+body .dsp-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+body .dsp-card-foot::before {
+  content: "";
+  width: 4px;
+  height: 4px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--dsw-alias-label-tertiary);
+  opacity: 0.65;
+}
+
+/* ---------- 浅色主题微调：卡片靠边框而不是阴影分层 ---------- */
+body:not([data-ds-dark-theme]) .dsp-card {
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-static-neutral-bluish-1000) 5%, transparent);
+}
+
+/* 深色主题：卡片抬一档底色，边框略收 */
+body[data-ds-dark-theme] .dsp-card {
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-3) 78%, var(--dsw-alias-bg-layer-2));
+  border-color: var(--dsw-alias-border-l2);
+  box-shadow: none;
+}
+
+body[data-ds-dark-theme] .dsp-search input {
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-3) 48%, transparent);
+}
+
+/* ---------- 窄屏：导航收成图标条 ---------- */
+@media (max-width: 900px) {
+  body [class*="_panel"] {
+    --dsp-rail: 64px;
+  }
+
+  body .dsp-group {
+    display: none;
+  }
+
+  body [class*="_panel"] > [class*="_nav"] [class*="_navLabel"] {
+    display: none;
+  }
+
+  body [class*="_panel"] > [class*="_nav"] [class*="_navCell"] {
+    justify-content: center;
+    padding: 0;
+  }
+
+  body .dsp-search {
+    max-width: 200px;
+  }
+}
