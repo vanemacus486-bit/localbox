@@ -1662,11 +1662,16 @@ function hslToRgb(h, s, l){
 window.addEventListener('resize', () => { stillBox(); });
 window.addEventListener('resize', () => { const c = screenBox(); if (c) c.dataset.key = ''; paintBackdrop(); });
 function clearScreen(){
-  screenBox().querySelectorAll('iframe,video,img,audio').forEach(el => {
+  const scr = screenBox();
+  clearImageSpread();
+  scr.querySelectorAll('iframe,video,img,audio').forEach(el => {
     if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
       for (const ev of ['ended','playing','loadeddata','error','waiting','stalled','play','pause','timeupdate','durationchange'])
         el['on' + ev] = null;
       try { el.pause(); el.removeAttribute('src'); el.load(); } catch (e) {}
+    } else if (el.tagName === 'IMG') {
+      el.onload = el.onerror = el.onclick = null;
+      try { el.removeAttribute('src'); } catch (e) {}
     }
     el.remove();
   });
@@ -1917,62 +1922,367 @@ function armWatchdog(v, id){
 // images[] 里。解析端已把 kind 分好：image 单图 · album 多图（第一张、第二张…）· live 实况动图。
 // 所以我们自己渲染：静态图铺满画面 + 底部翻页条；带实况的那张点一下（空格）播它那几秒 mp4。
 // 契约没破：不写任何文件，翻到第几张只在这个会话的内存里。
-let imgState = null;                    // {id, j, i, n}；i 从 0 起
+let imgState = null;                    // {id, j, i, n, spread, spreadStart, renderVersion}；i 从 0 起
 function imgBar(){ return document.getElementById('imgbar'); }
 function imgNow(){ return imgState ? imgState.j.images[imgState.i] : null; }
+function releaseImageEl(el){
+  if (!el) return;
+  el.onload = el.onerror = el.onclick = null;
+  if (el.tagName === 'IMG') { try { el.removeAttribute('src'); } catch (_) {} }
+  el.remove();
+}
+function resetMediaInline(el){
+  if (!el) return;
+  for (const prop of ['left','top','right','bottom','width','height','transform','visibility']) el.style[prop] = '';
+}
+function galleryImageUrls(entry){
+  return [entry && entry.url, ...((entry && entry.urls) || [])].filter((u, i, a) => u && a.indexOf(u) === i);
+}
+function spreadCurrent(id, token, version){
+  return !!(imgState && String(imgState.id) === String(id) && imgState.spread &&
+    playBox.dataset.media === 'gallery' && playToken === token && String(playId) === String(id) &&
+    imgState.renderVersion === version);
+}
 // 图集/图片的状态行**底**：形态 + 第 x/n 张（+ 有没有动图）。走 statBase，
 // 这样预载的「下一条已预载」只占「额外」那格，两边不打架。
 function imgBase(){
   if (!imgState) return '';
   const e = imgNow() || {};
   let s = statLine(imgState.j);
-  if (imgState.n > 1) s += ' · 第 ' + (imgState.i + 1) + '/' + imgState.n + ' 张';
-  if (e.live) s += ' · 动图';
+  if (imgState.spread && imgState.n > 1) {
+    s += ' · 第 ' + (imgState.spreadStart + 1) + '–' + (imgState.spreadStart + 2) + '/' + imgState.n + ' 张拼合';
+  } else if (imgState.n > 1) {
+    s += ' · 第 ' + (imgState.i + 1) + '/' + imgState.n + ' 张';
+  }
+  if (!imgState.spread && e.live) s += ' · 动图';
   return s;
 }
-function imgRender(){
+function syncGalleryButton(){
+  const scr = screenBox();
+  const live = (!imgState || imgState.spread) ? null : scr.querySelector('video.vplive');
+  const button = document.getElementById('cplay');
+  if (!button) return;
+  button.disabled = !live;
+  const sync = () => { button.dataset.state = live && !live.paused ? 'playing' : 'paused'; };
+  if (live) live.onplay = live.onpause = sync;
+  sync();
+}
+function takeSpreadImage(scr, id, index){
+  const wrap = scr.querySelector('.gallery-spread');
+  if (!wrap) return null;
+  let keep = null;
+  for (const img of [...wrap.querySelectorAll('img')]) {
+    const match = img.dataset.aid === String(id) && Number(img.dataset.index) === index;
+    if (match && !keep) {
+      img.remove();
+      img.onload = img.onerror = img.onclick = null;
+      keep = img;
+    } else releaseImageEl(img);
+  }
+  wrap.remove();
+  return keep;
+}
+function clearImageSpread(){
+  const scr = screenBox(); if (!scr) return;
+  const wrap = scr.querySelector('.gallery-spread');
+  if (wrap) {
+    for (const img of [...wrap.querySelectorAll('img')]) releaseImageEl(img);
+    wrap.remove();
+  }
+  if (imgState) { imgState.spread = false; imgState.spreadStart = 0; }
+}
+function makeGalleryImg(){
+  const img = document.createElement('img');
+  img.alt = '';
+  img.setAttribute('referrerpolicy', 'no-referrer');
+  img.decoding = 'async';
+  return img;
+}
+function ensureSpreadDom(scr){
+  let wrap = scr.querySelector('.gallery-spread');
+  if (wrap) return wrap;
+  wrap = document.createElement('div');
+  wrap.className = 'gallery-spread';
+  wrap.innerHTML = '<div class="spread-side spread-left"><img alt="" referrerpolicy="no-referrer" decoding="async"></div>'
+    + '<div class="spread-main"><img class="spread-image" alt="" referrerpolicy="no-referrer" decoding="async">'
+    + '<img class="spread-image" alt="" referrerpolicy="no-referrer" decoding="async"></div>'
+    + '<div class="spread-side spread-right"><img alt="" referrerpolicy="no-referrer" decoding="async"></div>';
+  scr.appendChild(wrap);
+  return wrap;
+}
+function layoutImageSpread(){
+  if (!imgState || !imgState.spread) return;
+  const scr = screenBox(); if (!scr) return;
+  const wrap = scr.querySelector('.gallery-spread'); if (!wrap) return;
+  const mainHost = wrap.querySelector('.spread-main'); if (!mainHost) return;
+  const mains = Array.from(mainHost.querySelectorAll('.spread-image'));
+  if (!mains.length) return;
+  const mainInfo = mains.map(img => {
+    const ok = img.dataset.failed !== '1' && img.complete && img.naturalWidth > 0 &&
+      img.naturalHeight > 0 && img.style.display !== 'none';
+    return {img, ok, ratio: ok ? img.naturalWidth / img.naturalHeight : 0};
+  });
+  const totalRatio = mainInfo.reduce((sum, m) => sum + m.ratio, 0);
+  const W = scr.clientWidth, H = scr.clientHeight;
+  if (totalRatio <= 0 || !W || !H) return;
+  const swap = playRot % 180 !== 0;
+  const h = swap ? Math.min(W * 0.88, H * 0.96 / totalRatio)
+                 : Math.min(H * 0.96, W * 0.88 / totalRatio);
+  const widths = mainInfo.map(m => m.ratio * h);
+  const totalW = widths.reduce((a, b) => a + b, 0);
+  const left = (W - totalW) / 2, top = (H - h) / 2;
+  mainInfo.forEach((m, k) => {
+    if (!m.ok) { m.img.style.display = 'none'; m.img.style.width = '0px'; m.img.style.height = '0px'; return; }
+    m.img.style.display = 'block';
+    m.img.style.width = widths[k] + 'px';
+    m.img.style.height = h + 'px';
+  });
+  mainHost.style.left = left + 'px';
+  mainHost.style.top = top + 'px';
+  mainHost.style.width = totalW + 'px';
+  mainHost.style.height = h + 'px';
+  wrap.style.transform = playRot ? ('rotate(' + playRot + 'deg)') : '';
+  wrap.dataset.rotation = String(playRot || 0);
+  wrap.dataset.mainHeight = String(h);
+  wrap.dataset.spreadWidth = String(totalW);
+  wrap.dataset.mainLeft = String(left);
+  wrap.dataset.mainTop = String(top);
+  const sideH = h * 0.90;
+  const sideTop = top + h * 0.04;
+  const peek = Math.min(W * 0.065, Math.max(0, left));
+  const leftHost = wrap.querySelector('.spread-left');
+  const rightHost = wrap.querySelector('.spread-right');
+  if (leftHost) {
+    const img = leftHost.querySelector('img');
+    const ok = img && img.dataset.failed !== '1' && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+    if (!ok) leftHost.hidden = true;
+    else {
+      leftHost.hidden = false;
+      leftHost.style.left = (left - peek) + 'px';
+      leftHost.style.top = sideTop + 'px';
+      leftHost.style.width = peek + 'px';
+      leftHost.style.height = sideH + 'px';
+      img.style.height = sideH + 'px';
+    }
+  }
+  if (rightHost) {
+    const img = rightHost.querySelector('img');
+    const ok = img && img.dataset.failed !== '1' && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+    if (!ok) rightHost.hidden = true;
+    else {
+      rightHost.hidden = false;
+      rightHost.style.left = (left + totalW) + 'px';
+      rightHost.style.top = sideTop + 'px';
+      rightHost.style.width = peek + 'px';
+      rightHost.style.height = sideH + 'px';
+      img.style.height = sideH + 'px';
+    }
+  }
+}
+function renderImageSpread(){
+  const scr = screenBox(); if (!scr || !imgState) return;
+  const s = imgState, id = s.id, token = playToken, version = s.renderVersion;
+  if (s.n < 2) { s.spread = false; imgRender(); return; }
+  const live = scr.querySelector('video.vplive');
+  if (live) {
+    live.pause(); live.onloadeddata = live.onerror = null;
+    live.removeAttribute('src'); live.remove();
+  }
+  const wrap = ensureSpreadDom(scr);
+  wrap.dataset.spread = String(s.spreadStart);
+  const leftHost = wrap.querySelector('.spread-left');
+  const mainHost = wrap.querySelector('.spread-main');
+  const rightHost = wrap.querySelector('.spread-right');
+  const slots = [
+    {kind:'left', index: s.spreadStart - 1, host: leftHost, main:false},
+    {kind:'main-left', index: s.spreadStart, host: mainHost, main:true, pos:0},
+    {kind:'main-right', index: s.spreadStart + 1, host: mainHost, main:true, pos:1},
+    {kind:'right', index: s.spreadStart + 2, host: rightHost, main:false}
+  ];
+  const pool = new Map();
+  for (const img of [...wrap.querySelectorAll('img')]) {
+    img.remove();
+    img.onload = img.onerror = img.onclick = null;
+    const idx = Number(img.dataset.index);
+    if (img.dataset.aid === id && Number.isInteger(idx) && !pool.has(idx)) pool.set(idx, img);
+    else releaseImageEl(img);
+  }
+  const single = scr.querySelector('img.vp:not(.spread-image)');
+  if (single) {
+    single.remove();
+    single.onload = single.onerror = single.onclick = null;
+    const idx = Number(single.dataset.index);
+    if (single.dataset.aid === id && Number.isInteger(idx) && !pool.has(idx)) pool.set(idx, single);
+    else releaseImageEl(single);
+  }
+  const usePre = idx => {
+    if (!preSelf || !Array.isArray(preSelf.els)) return null;
+    const k = preSelf.els.findIndex(el => el.dataset.aid === id && Number(el.dataset.index) === idx);
+    if (k < 0) return null;
+    return preSelf.els.splice(k, 1)[0];
+  };
+  for (const host of [leftHost, mainHost, rightHost]) {
+    if (host) for (const img of [...host.querySelectorAll('img')]) releaseImageEl(img);
+  }
+  for (const slot of slots) {
+    if (slot.index < 0 || slot.index >= s.n) {
+      if (!slot.main && slot.host) slot.host.hidden = true;
+      continue;
+    }
+    const entry = s.j.images[slot.index] || {};
+    const urls = galleryImageUrls(entry);
+    let img = pool.get(slot.index) || usePre(slot.index);
+    if (img) pool.delete(slot.index);
+    else { img = makeGalleryImg(); img.dataset.aid = id; img.dataset.index = String(slot.index); }
+    img.className = slot.main ? 'spread-image' : 'spread-side-image';
+    img.dataset.aid = id;
+    img.dataset.index = String(slot.index);
+    img.dataset.slot = slot.kind;
+    img.dataset.loaded = '0';
+    img.dataset.failed = '';
+    resetMediaInline(img);
+    img.alt = '';
+    img.referrerPolicy = 'no-referrer';
+    img.decoding = 'async';
+    img.onclick = null;
+    if (slot.main) mainHost.appendChild(img);
+    else { slot.host.hidden = false; slot.host.appendChild(img); }
+    const currentSrc = img.getAttribute('src') || '';
+    let startTry = urls.indexOf(currentSrc);
+    if (startTry < 0) startTry = 0;
+    img.dataset.try = String(startTry);
+    const fail = () => {
+      if (!spreadCurrent(id, token, version)) return;
+      const k = parseInt(img.dataset.try || '0', 10) + 1;
+      if (k < urls.length) {
+        img.dataset.try = String(k);
+        img.style.visibility = 'hidden';
+        img.src = urls[k];
+        return;
+      }
+      img.dataset.failed = '1';
+      img.dataset.loaded = '0';
+      img.style.visibility = 'hidden';
+      if (slot.main) { img.style.display = 'none'; layoutImageSpread(); }
+      else if (slot.host) slot.host.hidden = true;
+    };
+    const markLoaded = () => {
+      if (!spreadCurrent(id, token, version)) return;
+      if (!img.naturalWidth || !img.naturalHeight) { fail(); return; }
+      img.dataset.loaded = '1';
+      img.style.visibility = '';
+      if (!slot.main && slot.host) slot.host.hidden = false;
+      layoutImageSpread();
+    };
+    img.onload = markLoaded;
+    img.onerror = fail;
+    if (!urls.length) { fail(); continue; }
+    if (currentSrc && urls.includes(currentSrc)) {
+      if (img.complete && img.naturalWidth) markLoaded();
+      else if (img.complete) { img.style.visibility = 'hidden'; img.src = urls[startTry]; }
+      else img.style.visibility = 'hidden';
+    } else {
+      img.style.visibility = 'hidden';
+      img.src = urls[0];
+    }
+  }
+  for (const img of pool.values()) releaseImageEl(img);
+  const bar = imgBar();
+  if (bar) {
+    bar.style.display = '';
+    const n = bar.querySelector('.n');
+    if (n) n.textContent = (s.spreadStart + 1) + '–' + (s.spreadStart + 2) + ' / ' + s.n;
+  }
+  syncGalleryButton();
+  statBase = imgBase();
+  setStat('');
+  primeSelf();
+  applyRot();
+}
+function renderSingleImage(){
   const scr = screenBox(); if (!scr || !imgState) return;
   const e = imgNow(); if (!e) return;
   const bar = imgBar();
   if (bar) { bar.style.display = ''; const n = bar.querySelector('.n');
              if (n) n.textContent = (imgState.i + 1) + ' / ' + imgState.n; }
-  let im = scr.querySelector('img.vp');
+  const reused = takeSpreadImage(scr, imgState.id, imgState.i);
+  let im = scr.querySelector('img.vp:not(.spread-image)');
+  if (reused && im && im !== reused) releaseImageEl(im);
+  if (reused) im = reused;
   if (!im) {
-    im = document.createElement('img');
-    im.className = 'vp'; im.alt = '';
-    im.setAttribute('referrerpolicy', 'no-referrer');
-    im.decoding = 'async';
-    im.onclick = () => imgToggleLive();          // 点画面 = 播/停这张的动图（和视频模式一个手感）
-    im.onerror = () => {                          // 镜像/签名挂了：换下一个镜像，全挂才跳过
-      const urls = (imgNow() || {}).urls || [];
-      const k = parseInt(im.dataset.try || '0', 10) + 1;
-      if (k < urls.length) { im.dataset.try = String(k); im.src = urls[k]; return; }
-      onBadImage(imgState.id);
-    };
+    im = makeGalleryImg();
     scr.appendChild(im);
   }
-  im.style.visibility = 'hidden';                 // 换张先藏、加载好再显，不留上一张的残影
-  im.dataset.try = '0';
+  im.className = 'vp';
+  resetMediaInline(im);
+  im.alt = '';
+  im.setAttribute('referrerpolicy', 'no-referrer');
+  im.decoding = 'async';
+  im.dataset.aid = imgState.id;
+  im.dataset.index = String(imgState.i);
+  im.onclick = () => imgToggleLive();
   const token = playToken, id = imgState.id;
-  im.onload = () => {
-    if (token !== playToken || playId !== id || !scr.contains(im) || !im.naturalWidth) return;
+  const urls = galleryImageUrls(e);
+  const currentSrc = im.getAttribute('src') || '';
+  let startTry = urls.indexOf(currentSrc);
+  if (startTry < 0) startTry = 0;
+  im.dataset.try = String(startTry);
+  const show = () => {
+    if (token !== playToken || String(playId) !== String(id) || !scr.contains(im) || !im.naturalWidth) return;
     noteWatch(id);
     im.style.visibility = ''; skipRun = 0; preFails = 0; paintBackdrop(); applyRot();
   };
-  im.src = e.url;
-  imgLiveAuto();                       // 实况：这张的动图自动循环播，声音交给配乐
-  const live = scr.querySelector('video.vplive');
-  const button = document.getElementById('cplay');
-  button.disabled = !live;
-  const sync = () => { button.dataset.state = live && !live.paused ? 'playing' : 'paused'; };
-  if (live) live.onplay = live.onpause = sync;
-  sync();
+  im.onload = show;
+  im.onerror = () => {
+    if (token !== playToken || String(playId) !== String(id) || !scr.contains(im)) return;
+    const k = parseInt(im.dataset.try || '0', 10) + 1;
+    if (k < urls.length) { im.dataset.try = String(k); im.style.visibility = 'hidden'; im.src = urls[k]; return; }
+    onBadImage(id);
+  };
+  if (!urls.length) { onBadImage(id); return; }
+  if (!currentSrc || !urls.includes(currentSrc)) {
+    im.style.visibility = 'hidden';
+    im.src = urls[0];
+  } else if (im.complete && im.naturalWidth) {
+    show();
+  } else if (im.complete) {
+    im.style.visibility = 'hidden';
+    im.src = urls[startTry];
+  } else {
+    im.style.visibility = 'hidden';
+  }
+  imgLiveAuto();
+  syncGalleryButton();
   statBase = imgBase();
   setStat('');
   applyRot();
 }
+function imgRender(){
+  const scr = screenBox(); if (!scr || !imgState) return;
+  imgState.renderVersion = (imgState.renderVersion || 0) + 1;
+  if (imgState.spread) { renderImageSpread(); return; }
+  renderSingleImage();
+}
+function toggleImageSpread(){
+  if (!imgState || playBox.dataset.media !== 'gallery' || imgState.n < 2) return false;
+  imgState.spread = !imgState.spread;
+  if (imgState.spread) imgState.spreadStart = Math.min(imgState.i, imgState.n - 2);
+  imgRender();
+  return true;
+}
+function stepImageSpread(delta){
+  const s = imgState;
+  if (!s || !s.spread || s.n < 2) return false;
+  const next = Math.max(0, Math.min(s.n - 2, s.spreadStart + delta));
+  if (next === s.spreadStart) return false;
+  s.spreadStart = next;
+  s.i = next;
+  imgRender();
+  return true;
+}
 function imgStep(d){
   if (!imgState) return false;
+  if (imgState.spread) return stepImageSpread(d);
   const i = imgState.i + d;
   if (i < 0 || i >= imgState.n) return false;     // 到头了：调用方去换条（末张 → 下一条）
   imgState.i = i;
@@ -2000,6 +2310,7 @@ function imgMusicStart(j){
 // 一跑就抛 ReferenceError，点图集里的图片直接没反应 —— 2026-10-14 发现并补上）。
 // 没有动图的那张（纯静图）什么都不做，别报错。
 function imgToggleLive(){
+  if (imgState && imgState.spread) return;
   const scr = screenBox(); if (!scr) return;
   const v = scr.querySelector('video.vplive');
   if (!v) return;
@@ -2055,7 +2366,7 @@ function showImages(j, id){
   hideCtlBar();                                   // 没有 <video>：藏自绘控制条
   const n = (j.images || []).length;
   if (!n) { imgState = null; onBadImage(id); return; }
-  imgState = {id: id, j: j, i: 0, n: n};
+  imgState = {id: id, j: j, i: 0, n: n, spread: false, spreadStart: 0, renderVersion: 0};
   playBox.dataset.media = 'gallery';
   imgMusicStart(j);                    // 图集/实况的「内容」就是照片 + 配乐（抖音也这么放）
   imgRender();
@@ -2074,10 +2385,21 @@ function preloadImage(entry, id){
 }
 // 主画面负责当前张和实况。离屏只保留前一张、后两张的静图。
 function primeSelf(){
+  if (!imgState) return;
   const {id, j, i} = imgState;
-  const keep = [i + 1, i + 2, i - 1];
+  let keep;
+  if (imgState.spread) {
+    const inSpread = new Set();
+    screenBox().querySelectorAll('.gallery-spread img').forEach(img => {
+      if (img.dataset.aid === id && img.dataset.index !== undefined) inSpread.add(Number(img.dataset.index));
+    });
+    keep = [imgState.spreadStart - 2, imgState.spreadStart + 3]
+      .filter(index => index >= 0 && index < imgState.n && !inSpread.has(index));
+  } else {
+    keep = [i + 1, i + 2, i - 1];
+  }
   const slot = preSelf || {els: []};
-  const retained = slot.els.filter(img => keep.includes(Number(img.dataset.index)));
+  const retained = slot.els.filter(img => keep.includes(Number(img.dataset.index)) && img.dataset.aid === id);
   dropSlot({els: slot.els.filter(img => !retained.includes(img))});
   for (const index of keep) {
     if (retained.some(img => Number(img.dataset.index) === index)) continue;
@@ -2426,6 +2748,7 @@ function rotTarget(){
   return scr.querySelector('video.vp:not(.vplive), img.vp:not(.spread-image)');
 }
 function applyRot(){
+  if (imgState && imgState.spread) { layoutImageSpread(); return; }
   const el = rotTarget(); if (!el) return;
   if (!playRot) {
     el.style.left = ''; el.style.top = ''; el.style.right = ''; el.style.bottom = '';
@@ -2517,6 +2840,15 @@ let hudDrag = null;
 const hudReducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const hudControls = 'button,select,input,.player-panel,.clip-pick,#plvol';
 function playerHudVisible(){ return playBox.classList.contains('show-controls'); }
+function topDialogOpen(){
+  if (document.querySelector('dialog[open]')) return true;
+  return ['modal','modal2','modal3','catrule','set','posPop'].some(id =>
+    document.getElementById(id)?.classList.contains('on'));
+}
+function togglePlayerControls(){
+  if (!playerHud || !playBox.classList.contains('on')) return;
+  setPlayerHud(!playerHudVisible());
+}
 function showPlayerHud(){
   clearTimeout(hudFadeTimer);
   playerHud.hidden = false;
@@ -2535,7 +2867,8 @@ function hidePlayerHud(animate){
 function scheduleHudFade(){
   clearTimeout(hudIdleTimer);
   if (!playerOperationMode || !playerHudVisible()) return;
-  const playing = Array.from(screenBox().querySelectorAll('video,audio')).some(media => !media.paused && !media.ended);
+  if (topDialogOpen()) return;
+  const playing = Array.from(screenBox().querySelectorAll('video:not(.vplive),audio')).some(media => !media.paused && !media.ended);
   if (!playing || hudDrag || (playerHud.hasAttribute('data-keyboard') && playerHud.contains(document.activeElement)) ||
       playerHud.querySelector(`:is(${hudControls}):hover,.player-panel:not([hidden])`)) return;
   hudIdleTimer = setTimeout(() => {
@@ -2568,6 +2901,45 @@ function setPlayerHud(visible){
   }
   hidePlayerHud(false);
 }
+// Ctrl 单击切换操作面板：按下只记录，松开确认本次没有参与任何组合/鼠标操作。
+const ctrlGesture = {code: null, allowed: false, playId: null, token: null};
+function ctrlTargetAllowed(target){
+  if (!(target instanceof Element) || !playBox.classList.contains('on') || !playerHud) return false;
+  if (topDialogOpen()) return false;
+  if (target.isContentEditable || target.closest('input,textarea,select,[role="textbox"],#playerFramePreview')) return false;
+  return true;
+}
+function cancelCtrlGesture(){ ctrlGesture.code = null; ctrlGesture.allowed = false; }
+function cancelCtrlIfPending(){ if (ctrlGesture.code) cancelCtrlGesture(); }
+window.addEventListener('keydown', e => {
+  if (e.code !== 'ControlLeft' && e.code !== 'ControlRight') { cancelCtrlIfPending(); return; }
+  if (e.repeat) return;
+  if (ctrlGesture.code) { cancelCtrlGesture(); return; }
+  ctrlGesture.code = e.code;
+  ctrlGesture.allowed = ctrlTargetAllowed(e.target) && !e.shiftKey && !e.altKey && !e.metaKey &&
+    !e.isComposing && e.keyCode !== 229;
+  ctrlGesture.playId = playId;
+  ctrlGesture.token = playToken;
+}, true);
+window.addEventListener('keyup', e => {
+  if (e.code !== 'ControlLeft' && e.code !== 'ControlRight') return;
+  const pending = ctrlGesture;
+  if (pending.code !== e.code) { cancelCtrlIfPending(); return; }
+  const allowed = pending.allowed && !e.shiftKey && !e.altKey && !e.metaKey &&
+    !e.isComposing && e.keyCode !== 229 && playBox.classList.contains('on') &&
+    playId === pending.playId && playToken === pending.token &&
+    ctrlTargetAllowed(e.target);
+  cancelCtrlGesture();
+  if (allowed) togglePlayerControls();
+}, true);
+window.addEventListener('blur', cancelCtrlIfPending);
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelCtrlIfPending(); });
+window.addEventListener('compositionstart', cancelCtrlIfPending, true);
+for (const type of ['pointerdown','mousedown','touchstart','wheel']) {
+  window.addEventListener(type, cancelCtrlIfPending, {capture:true, passive:true});
+}
+document.addEventListener('bridge:playchange', cancelCtrlIfPending);
+document.addEventListener('bridge:playclose', cancelCtrlIfPending);
 function clearHudDrag(event){
   if (!hudDrag || (event && event.pointerId !== hudDrag.pointerId)) return;
   hudDrag.target.closest('#plvol')?.removeAttribute('data-dragging');
@@ -4553,6 +4925,7 @@ document.addEventListener('keydown', e => {
       e.preventDefault();
       return;
     }
+    if (topDialogOpen()) return;
     if (target.isContentEditable || target.closest('input:not([type="range"]),textarea,select,[role="textbox"]')) return;
     if (e.key === 'Enter' && target.closest('button,a[href]')) return;
     if (pk === 'm' || pk === 'f'){
@@ -4561,7 +4934,7 @@ document.addEventListener('keydown', e => {
       if (pk === 'f' && !e.shiftKey) toggleBig();
       if (pk === 'm'){
         if (e.shiftKey || !playerHud) toggleMute();
-        else setPlayerHud(!playerOperationMode);
+        else togglePlayerControls();
       }
       return;
     }
@@ -4569,6 +4942,11 @@ document.addEventListener('keydown', e => {
     if (imgState && (pk === 'a' || pk === 'd') && !e.shiftKey && !e.defaultPrevented &&
         !target.closest('dialog[open]')) {
       imgStep(pk === 'a' ? -1 : 1);
+      e.preventDefault();
+      return;
+    }
+    if (imgState && pk === 's' && !e.shiftKey && !e.defaultPrevented) {
+      toggleImageSpread();
       e.preventDefault();
       return;
     }
