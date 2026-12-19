@@ -1,6 +1,6 @@
-# Bridge Windows 桌面应用
+# Local Box Windows 桌面应用
 
-在项目根目录双击 `Bridge.exe`，或使用桌面上的 Bridge 快捷方式。
+部署检查通过后，在项目根目录双击 `LocalBox.exe`。安装和迁移步骤见 [Windows 安装与迁移](../docs/windows-deployment.md)。
 
 应用使用 Windows 原生窗口与 Microsoft Edge WebView2，直接读取现有 `douyin_data/Bridge.html` 和封面。收藏、分类、喜欢、回收站、搜索和播放器继续使用原来的界面。页面在独立的应用窗口中运行，外部抖音链接交给默认浏览器。
 
@@ -14,7 +14,7 @@
 
 ## 启动与缓存（2026-11-20）
 
-正常打开仍使用项目根目录 `Bridge.exe`。启动先完成账号事务恢复、本地权限资料和页面升级，再并行加载 WebView2 与本地服务。服务尚未就绪时可以浏览和搜索；播放、更新和账号操作会等待服务准备好，失败后可重试。关闭仍会退出，不驻留托盘，也不会自动重新扫码或同步远端库。
+正常打开仍使用项目根目录 `LocalBox.exe`。启动先完成账号事务恢复、本地权限资料和页面升级，再并行加载 WebView2 与本地服务。服务尚未就绪时可以浏览和搜索；播放、更新和账号操作会等待服务准备好，失败后可重试。关闭仍会退出，不驻留托盘，也不会自动重新扫码或同步远端库。
 
 每个库的 `douyin_data/.bridge-page-cache.json` 保存页面和相关程序输入的内容指纹。无变化时跳过整个内嵌库的重复解析与生成；仍需读取文件计算指纹。首次运行、页面或相关源码改变、账号资料改变、缓存缺失或损坏都会重新校验。缓存命中不会绕过账号恢复、操作锁、权限资料修复和账号配置；账号配置无变化不重写，有变化则原子发布。页面在校验后被并发改写时不会签发有效缓存。
 
@@ -26,7 +26,7 @@
 
 ## 首次使用与账号
 
-直接打开项目根目录 `Bridge.exe`。空安装也会显示欢迎引导，无需先创建收藏库、运行终端或手改配置。选择「扫码登录」，在抖音官方 Edge 窗口用本人手机扫码并确认；Bridge 不代替本人授权。已有库保留原地，可用「验证原有账号」核实有效原会话。若原登录已过期且无法证明旧库归属，软件保留旧库并提示通过「添加账号」建立独立库，不把新扫码账号直接合并进未知归属的旧库。已识别的重复账号不会重复登记。
+直接打开项目根目录 `LocalBox.exe`。空安装也会显示欢迎引导，无需先创建收藏库、运行终端或手改配置。选择「扫码登录」，在抖音官方 Edge 窗口用本人手机扫码并确认；Bridge 不代替本人授权。已有库保留原地，可用「验证原有账号」核实有效原会话。若原登录已过期且无法证明旧库归属，软件保留旧库并提示通过「添加账号」建立独立库，不把新扫码账号直接合并进未知归属的旧库。已识别的重复账号不会重复登记。
 
 身份验证要求官方本人资料接口成功返回 `uid` 与 `sec_uid`；仅存在 Cookie、HTTP 200 或接口 `status_code=0` 都不代表登录完成。关闭扫码窗口、超时或取消后可重试；网络、空响应和访问限制会报错，不能当作已登录或已完成采集。
 
@@ -84,15 +84,13 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File .\desktop\build.ps1 -Shortcut
 ```
 
-保留正在运行的应用时可并行构建：`powershell -NoProfile -ExecutionPolicy Bypass -File .\desktop\build.ps1 -Offline -OutputName Bridge.next.exe`，产物为根目录 `Bridge.next.exe` 和对应 `.config`。默认仍输出 `Bridge.exe`；两条路径都会拒绝覆盖同名正在运行的程序。并行产物沿用项目资源和正常实例约束，不会自动替换或重启当前窗口。
+保留正在运行的应用时可并行构建：`powershell -NoProfile -ExecutionPolicy Bypass -File .\desktop\build.ps1 -Offline -OutputName LocalBox.next.exe`，产物为根目录 `LocalBox.next.exe` 和对应 `.config`。默认输出 `LocalBox.exe`。两条路径都会拒绝覆盖同名正在运行的程序。并行产物沿用项目资源和正常实例约束，当前窗口可继续使用。
 
 构建脚本使用 Windows 自带 .NET Framework 4.x C# 编译器，不需要安装完整 .NET SDK。第一次构建若缺少 WebView2 SDK，会从 Microsoft 官方 NuGet 源下载固定版本 `1.0.3912.50` 并校验 SHA-256。
 
-运行依赖：64 位 Windows 10/11、.NET Framework 4.7.2 及以上、Microsoft Edge WebView2 Runtime、现有 Python 虚拟环境及 `requirements.txt` 依赖。换电脑后先运行项目 `install.ps1` 恢复 Python 环境和登录态，再执行以上构建命令。若电脑没有 WebView2 Runtime，安装 Microsoft Edge WebView2 Evergreen Runtime 后再启动。
+运行依赖及迁移说明见 [Windows 安装与迁移](../docs/windows-deployment.md)。`LocalBox.exe` 需与配套的 `.config`、`desktop/runtime/`、源码和前端资源放在同一发布目录，Python 环境在该目录下由安装器建立。
 
-`Bridge.exe` 是本项目的桌面入口，需与项目文件一起使用；移动到其他文件夹时须一起移动源码、`desktop/runtime/`、Python 环境和数据。不要只复制这个 EXE。
-
-生成文件：项目根目录的 `Bridge.exe`、`Bridge.exe.config`、`desktop/runtime/`。源码入口为 `desktop/BridgeApp.cs`，应用图标沿用 `assets/Bridge.ico`。
+生成文件为项目根目录的 `LocalBox.exe`、`LocalBox.exe.config` 和 `desktop/runtime/`。源码入口为 `desktop/BridgeApp.cs`，应用图标使用 `assets/LocalBox.ico`。
 
 ## 已修复的问题（2026-11-14）
 
@@ -106,7 +104,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\desktop\build.ps1 -Shortcu
 ## 验证
 
 ```powershell
-.\Bridge.exe --smoke-test
+.\LocalBox.exe --smoke-test
 ```
 
 冒烟测试使用临时独立浏览资料，写入 `desktop/smoke-result.json` 和 `desktop/smoke.png` 后退出。检查真实页面加载、卡片数量、本地存储读写和播放服务连接；本次新建的播放服务随测试退出。测试模式下更新与重建只记录动作，不运行真实抓取。

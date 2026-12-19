@@ -34,6 +34,7 @@
 import argparse
 import datetime
 import json
+import os
 import shutil
 import sys
 import time
@@ -352,6 +353,49 @@ def write_lib(rows):
         print("   %-6s %5d 条  %s" % (y, years[y], "#" * min(60, years[y] // 40)))
 
 
+_COMPLETE_MARKER = ".run-complete.json"
+
+
+def _write_completion_marker(run_dir, mode, pages):
+    """明确的成功证据：只有本轮抓取+写库都成功后调用；中断/失败目录不会有它。"""
+    if run_dir is None:
+        return
+    run_dir = Path(run_dir)
+    tmp = None
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        tmp = run_dir / (_COMPLETE_MARKER + "." + str(os.getpid()) + ".tmp")
+        tmp.write_text(json.dumps({
+            "complete": True,
+            "mode": mode,
+            "pages": pages,
+            "completed_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        }, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, run_dir / _COMPLETE_MARKER)
+    except Exception:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
+def _auto_manage_history():
+    """同步成功后顺带无损归档旧的已完成运行；失败不影响本轮同步结果。"""
+    try:
+        from sync_history import auto_manage
+        result = auto_manage(DATA)
+        archived = result.get("archived") or []
+        if archived:
+            print(">>> 历史归档：%d 个旧运行目录，节省约 %.1f MB"
+                  % (len(archived), result.get("saved_bytes", 0) / 1048576.0))
+        elif result.get("errors"):
+            print(">>> 历史归档未执行（原数据保留）：%s"
+                  % result["errors"][0].get("error", "未知错误"))
+    except Exception as e:
+        print(">>> 历史归档跳过：%s" % type(e).__name__)
+
+
 def run_from_dir(run_dir, full=False, force=False):
     rows, semis, nfiles = douyin_like.derive(run_dir)
     print(">>> 整理出 %d 条（%d 个分页文件，跨年边界 %d 页）" % (len(rows), nfiles, semis))
@@ -532,6 +576,7 @@ def main():
     if not args.full:
         if not new_ids:
             print(">>> 没有新喜欢，数据文件不动（仍是 %d 条）" % len(known))
+            _auto_manage_history()
             return 0
         # 增量：本轮的页也要有个目录才能复用 derive 的窗口反推
         tmp = RUNS / ("inc_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -541,7 +586,11 @@ def main():
         prune_inc(keep=10)      # 增量目录只是当次推导用，别攒成一堆
         # derive 按文件里每个分页的 max_cursor 递推窗口，第一页的上界是"现在"
         # （跟滚动版一致）—— 文件名按页序排列已保证顺序。
-        return run_from_dir(tmp, full=False, force=True)
+        rc = run_from_dir(tmp, full=False, force=True)
+        if rc == 0:
+            _write_completion_marker(tmp, "incremental", len(pages))
+            _auto_manage_history()
+        return rc
 
     if not pages:
         print("!! 一页都没抓到")
@@ -553,6 +602,9 @@ def main():
               % args.max_pages)
         print("!! 继续：venv\\Scripts\\python.exe douyin_like_http.py --full --resume --max-pages 6000")
         return 2
+    if rc == 0:
+        _write_completion_marker(rdir, "full", len(pages))
+        _auto_manage_history()
     return rc
 
 

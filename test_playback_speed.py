@@ -23,22 +23,7 @@ def main():
 
     with sync_playwright() as pw:
         browser = launch(pw)
-        generator = browser.new_page()
-        encoded = generator.evaluate("""async () => {
-          const canvas = document.createElement('canvas'); canvas.width=160; canvas.height=90;
-          const g=canvas.getContext('2d'); g.fillStyle='#bba782'; g.fillRect(0,0,160,90);
-          const stream=canvas.captureStream(10), chunks=[];
-          const recorder=new MediaRecorder(stream,{mimeType:'video/webm;codecs=vp8'});
-          const stopped=new Promise(resolve=>recorder.onstop=resolve);
-          recorder.ondataavailable=e=>chunks.push(e.data);
-          recorder.start();
-          const timer=setInterval(()=>{g.fillStyle='#bba782';g.fillRect(0,0,160,90);g.fillStyle='#202020';g.fillText(String(Date.now()),5,45);},100);
-          await new Promise(resolve=>setTimeout(resolve,3000)); recorder.stop(); await stopped;
-          clearInterval(timer); stream.getTracks().forEach(t=>t.stop());
-          return await new Promise(resolve=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.readAsDataURL(new Blob(chunks,{type:'video/webm'}));});
-        }""")
-        video = base64.b64decode(encoded)
-        generator.close()
+        video = (ROOT/'test_fixtures'/'playback_keyboard.webm').read_bytes()
         wav = io.BytesIO()
         with wave.open(wav, 'wb') as out:
             out.setnchannels(1); out.setsampwidth(2); out.setframerate(8000)
@@ -72,6 +57,7 @@ def main():
         page.click('#grid .card[data-id="300000000"] .desc')
         page.wait_for_function("curVideo() && curVideo().readyState >= 2 && !curVideo().paused")
         page.evaluate('curVideo().pause()')
+        page.keyboard.press('m')
         check('normal speed by default', page.locator('#plspeed').input_value() == '1')
         for rate in ['0.5','0.75','1','1.25','1.5','1.75','2']:
             page.select_option('#plspeed', rate)
@@ -114,11 +100,14 @@ def main():
         page.evaluate('setVolEnabled(true)')
         check('local playback re-enables speed', page.locator('#plspeed').is_enabled())
         page.select_option('#plspeed','2')
+        page.click('#plmore')
         page.click('#plclose')
+        page.wait_for_function('!document.fullscreenElement')
         page.click('#grid .card[data-id="300000000"] .desc')
         page.wait_for_function('curVideo() && curVideo().readyState >= 2')
         page.evaluate('curVideo().pause()')
         check('reopen retains session speed', page.evaluate('curVideo().playbackRate') == 2)
+        page.keyboard.press('m')
         page.select_option('#plspeed','1.25')
         page.locator('#plspeed').blur()
         output = ROOT / '_runs' / 'playback_speed'
@@ -126,7 +115,9 @@ def main():
         page.screenshot(path=str(output/'player.png'))
         rect = page.locator('#plspeed').bounding_box()
         check('selector fits viewport', rect and rect['x'] >= 0 and rect['y']+rect['height'] <= 864, rect)
-        for width, height in [(1280,720),(900,700),(700,600)]:
+        page.keyboard.press('f')
+        page.wait_for_function('!document.fullscreenElement')
+        for width, height in [(1280,720),(900,700),(700,600),(390,844),(320,568)]:
             page.set_viewport_size({'width':width,'height':height})
             page.locator('#plspeed').scroll_into_view_if_needed()
             bounds = page.locator('#plspeed').bounding_box()

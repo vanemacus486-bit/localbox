@@ -49,6 +49,7 @@ def fixture_html(size=1250):
         ) for i in range(n)]
     data = {"fav": rows(650, "1", "favorite-only"),
             "hot": rows(650, "2", "category-only"),
+            "other": rows(180, "5", "other-category-only"),
             "like": rows(size, "3", "liked-only"),
             "bin": rows(60, "4", "recycled-only")}
     batches = {}
@@ -60,7 +61,8 @@ def fixture_html(size=1250):
                         for j in range(0, len(items), 600)]
     replacements = {"__DATA__": json.dumps(data, ensure_ascii=False),
                     "__BATCHES__": json.dumps(batches),
-                    "__CATS__": json.dumps({"hot": {"label": "测试分类", "hint": "synthetic", "terms": []}}),
+                    "__CATS__": json.dumps({"hot": {"label": "测试分类", "hint": "synthetic", "terms": []},
+                                            "other": {"label": "测试分类乙", "hint": "synthetic", "terms": []}}),
                     "__PROTOCOL__": json.dumps("fixture:no-op"), "__BUILD__": "0",
                     "__SNAPSHOT__": "frontend-optimizations-synthetic", "__FAVICON__": "", "__MARK__": ""}
     html = load_template().replace('<script src="bridge-auth.js"></script>', '<script>window.BRIDGE_AUTH="synthetic-offline";</script>')
@@ -74,7 +76,7 @@ class FrontendOptimizationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.html = fixture_html()
         cls.report = dict(
-            synthetic_only=True, fixture_rows={"fav": 650, "hot": 650, "like": 1250, "bin": 60},
+            synthetic_only=True, fixture_rows={"fav": 650, "hot": 650, "other": 180, "like": 1250, "bin": 60},
             fixture_sha256=hashlib.sha256(cls.html.encode()).hexdigest(),
             network_policy="Only synthetic fixture HTML and PNG covers fulfilled; all other browser requests aborted",
             blocked_request_counts={}, unexpected_write_requests=[], pageerrors=[], cases=[],
@@ -158,10 +160,10 @@ class FrontendOptimizationTests(unittest.TestCase):
           playMedia = (id,d) => { __effects.play.push({id,author:d.author_uid}); };
           ensurePreload = id => { __effects.preload.push(id); };
           postExclude = (...args) => { __effects.exclude.push(args); return Promise.resolve({ok:true,n:0,count:0}); };
-          document.getElementById('grid').addEventListener('click', e => {
-            const b=e.target.closest('button'); if (b) __effects.clicks.push({trusted:e.isTrusted,
+          document.addEventListener('click', e => {
+            const b=e.target.closest('#grid button'); if (b) __effects.clicks.push({trusted:e.isTrusted,
               action:b.dataset.action || 'tag',tagName:b.tagName,id:b.closest('.card')?.dataset.id});
-          });
+          }, true);
         }""")
 
     def check(self, name, passed, evidence):
@@ -172,7 +174,8 @@ class FrontendOptimizationTests(unittest.TestCase):
         page = page or self.page
         if page.locator("#sidebarOpen").is_visible():
             page.locator("#sidebarOpen").click()
-        page.locator(f'#tabs [data-tab="{key}"]').click()
+        selector = '#sidebarCatsInner [data-cat-key="hot"]' if key == 'hot' else f'#tabs [data-tab="{key}"]'
+        page.locator(selector).click()
         page.wait_for_function("key => document.body.dataset.tab === key", arg=key)
 
     def open_search(self, page=None):
@@ -185,6 +188,58 @@ class FrontendOptimizationTests(unittest.TestCase):
         page = page or self.page
         page.wait_for_function("""q => document.getElementById('grid').getAttribute('aria-busy') === 'false'
           && document.getElementById('search').value === q && ST[tab].q === q""", arg=query)
+
+    def test_tab_switch_limits_card_work_and_restores_scrolled_rows(self):
+        self.page.evaluate('''() => {
+          const original = cardHTML;
+          window.cardBuilds = 0;
+          cardHTML = (...args) => { cardBuilds++; return original(...args); };
+        }''')
+        def settle():
+            self.page.evaluate('''async () => {
+              for (let i=0; i<6; i++) await new Promise(requestAnimationFrame);
+            }''')
+
+        def inspect():
+            settle()
+            return self.page.evaluate('''() => {
+              const cards = [...document.querySelectorAll('#grid .card')];
+              const visible = cards.filter(c => {
+                const r = c.getBoundingClientRect();
+                return r.bottom > 0 && r.top < innerHeight;
+              });
+              return {visible:visible.length, missing:visible.filter(c=>!c.querySelector('.shot-play')).length,
+                live:cards.filter(c=>c.firstElementChild).length, builds:cardBuilds, anchor:captureAnchor()};
+            }''')
+
+        for key, index in [('like', 470), ('fav', 250)]:
+            self.page.evaluate('cardBuilds = 0')
+            self.select_tab(key)
+            first = inspect()
+            self.check('tab entry builds only nearby rows', 0 < first['builds'] < 80 and
+                       first['visible'] and not first['missing'], first)
+            self.page.evaluate('i => mountedCards()[i].scrollIntoView({block:"center"})', index)
+            deep = inspect()
+            self.check('fast scroll paints every visible card', deep['visible'] and not deep['missing']
+                       and deep['live'] < 80, deep)
+            if key == 'like':
+                saved = deep['anchor']
+        self.select_tab('like')
+        back = inspect()
+        self.check('return keeps the same row and pixel offset', back['anchor']['id'] == saved['id']
+                   and abs(back['anchor']['top'] - saved['top']) <= 1 and not back['missing'], back)
+        for cols in [8, 4]:
+            self.page.evaluate('n => setCols(n, false)', cols)
+            resized = inspect()
+            self.check('column changes keep viewport filled', resized['visible'] and not resized['missing'], resized)
+        self.page.evaluate('''() => {
+          ST.like.focus = mountedCards()[100].dataset.id;
+          paintFocus().querySelector('.shot-play').focus({preventScroll:true});
+          move(1);
+        }''')
+        settle()
+        self.assertTrue(self.page.evaluate('''() => document.activeElement === mountedCards()[101].querySelector('.shot-play')
+          && ST.like.focus === mountedCards()[101].dataset.id'''))
 
     def test_continuous_input_coalesces_and_preserves_navigation_nodes(self):
         self.select_tab("like")
@@ -241,7 +296,7 @@ class FrontendOptimizationTests(unittest.TestCase):
           dropRow(id); render();
           return {id,before,after:{hot:DATA.hot.length,fav:DATA.fav.length,like:DATA.like.length},
             targetDisconnected:!target.isConnected,count:document.querySelectorAll('#grid .card').length,
-            remainingSame:kept.every(x=>x.c===document.querySelector('#grid [data-id="'+x.id+'"]') && x.img===x.c.querySelector('img')),
+            remainingSame:kept.every(x=>x.c===document.querySelector('#grid [data-id="'+x.id+'"]') && (!x.img || x.img===x.c.querySelector('img'))),
             writes:__effects.exclude.length};
         }""")
         self.check("dropRow plus render deletes only target, retaining all sibling cards/images",
@@ -400,17 +455,17 @@ class FrontendOptimizationTests(unittest.TestCase):
         card = self.page.locator("#grid .card").first
         author = card.locator(".au")
         author.click()
-        self.page.wait_for_function("authorMode !== null && document.getElementById('play').classList.contains('on')")
-        actual = self.page.evaluate("""() => ({uid:authorMode.uid,count:authorMode.list.length,
-          allSameAuthor:authorMode.list.every(d=>d.author_uid===authorMode.uid),
-          panel:!document.getElementById('pauth').hidden,confirm:document.getElementById('modal3').classList.contains('on'),
-          writes:__effects.exclude.length,play:__effects.play,preload:__effects.preload,
-          click:__effects.clicks.at(-1),hotCount:DATA.hot.length})""")
-        self.check("trusted author click enters author pool without exclusion confirmation or writes",
-                   actual["uid"] == "10000" and actual["count"] > 1 and actual["allSameAuthor"] and actual["panel"]
-                   and not actual["confirm"] and actual["writes"] == 0 and actual["hotCount"] == 650
-                   and actual["click"]["trusted"] and actual["click"]["action"] == "author"
-                   and len(actual["play"]) >= 1, actual)
+        self.page.locator('#libraryAuthor[open]').wait_for(state='visible')
+        actual = self.page.evaluate("""() => {
+          const rows = [...document.querySelectorAll('#libraryAuthor .la-work')];
+          return {count:rows.length, allSameAuthor:rows.every(b=>itemOf(b.dataset.id)?.author_uid==='10000'),
+            confirm:document.getElementById('modal3').classList.contains('on'),writes:__effects.exclude.length,
+            play:__effects.play,click:__effects.clicks.at(-1),hotCount:DATA.hot.length};
+        }""")
+        self.check('trusted author click opens the read-only library dialog without playing',
+                   actual['count'] > 1 and actual['allSameAuthor'] and not actual['confirm']
+                   and not actual['writes'] and not actual['play'] and actual['hotCount'] == 650
+                   and actual['click']['trusted'] and actual['click']['action'] == 'author', actual)
 
     def test_manage_author_is_separate_confirmation_without_preconfirmation_write(self):
         self.select_tab("hot")
@@ -438,11 +493,14 @@ class FrontendOptimizationTests(unittest.TestCase):
                     control.press(key)
                     self.page.locator("#play.on").wait_for(state="visible")
                     opened = self.page.evaluate("""() => ({id:playId,count:__effects.play.length,
-                      focusedClose:document.activeElement===document.getElementById('plclose'),click:__effects.clicks.at(-1)})""")
+                      focusedPlayer:document.activeElement===document.querySelector('#play .screen') && playerHud.hidden,click:__effects.clicks.at(-1)})""")
                     self.check("native button key opens requested playback", tag == dict(tag="BUTTON", type="button")
-                               and opened["id"] == "200000000" and opened["count"] == 1 and opened["focusedClose"]
+                               and opened["id"] == "200000000" and opened["count"] == 1 and opened["focusedPlayer"]
                                and opened["click"]["trusted"], dict(control=selector,key=key,opened=opened,element=tag))
+                    self.page.keyboard.press('m')
+                    self.page.locator('#plmore').click()
                     self.page.locator("#plclose").click()
+                    self.page.wait_for_function('!document.fullscreenElement')
                     restored = self.page.evaluate("document.activeElement===window.__originalControl && !document.getElementById('play').classList.contains('on')")
                     self.check("closing playback restores exact initiating native control", restored,
                                dict(control=selector,key=key,restored=restored))
@@ -453,10 +511,11 @@ class FrontendOptimizationTests(unittest.TestCase):
         self.page.evaluate("window.__dialogInitiator=document.activeElement")
         initiator.press("Enter")
         self.page.locator("#play.on").wait_for(state="visible")
+        self.page.keyboard.press('Tab')
         bounds = self.page.evaluate("""() => {
           const dialog=document.getElementById('play');
           window.__dialogControls=[...dialog.querySelectorAll('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')]
-            .filter(e=>e.getClientRects().length && getComputedStyle(e).visibility!=='hidden');
+            .filter(e=>e.tabIndex >= 0 && e.getClientRects().length && getComputedStyle(e).visibility!=='hidden');
           return {count:__dialogControls.length,first:__dialogControls[0].id,last:__dialogControls.at(-1).id};
         }""")
         self.page.evaluate("__dialogControls.at(-1).focus()")
@@ -474,7 +533,9 @@ class FrontendOptimizationTests(unittest.TestCase):
                    bounds["count"] > 2 and forward and backward and all(s["inside"] for s in sequence),
                    dict(bounds=bounds,forward=forward,backward=backward,sequence=sequence))
         # Escape is a distinct close path from clicking the close control.
-        self.page.locator("#plclose").focus()
+        if self.page.evaluate('!!document.fullscreenElement'):
+            self.page.keyboard.press('f')
+            self.page.wait_for_function('!document.fullscreenElement')
         self.page.keyboard.press("Escape")
         restored = self.page.evaluate("document.activeElement===__dialogInitiator && !document.getElementById('play').classList.contains('on')")
         self.check("Escape restores exact playback initiating control", restored, dict(restored=restored))
@@ -502,7 +563,10 @@ class FrontendOptimizationTests(unittest.TestCase):
                     self.check("Enter after J/K activates the newly focused target",
                                played["id"] == expected and played["plays"] == [expected],
                                dict(control=selector,key=key,expected=expected,actual=played))
+                    self.page.keyboard.press('m')
+                    self.page.locator('#plmore').click()
                     self.page.locator("#plclose").click()
+                    self.page.wait_for_function('!document.fullscreenElement')
                     self.check("closing after J/K returns to newly selected native control",
                                self.page.evaluate("document.activeElement===__movedControl"),
                                dict(control=selector,key=key,expected=expected))
@@ -574,13 +638,15 @@ class FrontendOptimizationTests(unittest.TestCase):
             self.page.set_viewport_size(dict(width=width,height=900))
             for columns in COLUMNS:
                 with self.subTest(width=width, columns=columns):
+                    if self.page.locator('#sidebarOpen').is_visible():
+                        self.page.locator('#sidebarOpen').click()
                     self.page.locator("#setopen").click()
                     self.page.locator(f'#colseg [data-cols="{columns}"]').click()
                     self.page.locator("#setclose").click()
                     self.page.evaluate("window.scrollTo(0,0)")
                     self.page.wait_for_timeout(35)
                     actual = self.page.evaluate("""() => {
-                      const grid=document.getElementById('grid'),card=grid.querySelector('.card'),r=card.getBoundingClientRect(),
+                      const grid=document.querySelector('#grid .bsec'),card=grid.querySelector('.card'),r=card.getBoundingClientRect(),
                         au=card.querySelector('.au'),pub=card.querySelector('.pub'),likes=card.querySelector('.likes'),win=card.querySelector('.meta.win');
                       const shown=e=>getComputedStyle(e).display!=='none';
                       const overflows=[...document.querySelectorAll('#grid .card')].slice(0,24).flatMap(c=>
@@ -635,9 +701,208 @@ class FrontendOptimizationTests(unittest.TestCase):
                    actual["reduced"] and all(milliseconds(actual[k]["transition"]) <= 1
                                              for k in ("hint","manage","exclude","tag","image")), actual)
         page.locator("#grid .card .au").first.tap()
-        page.locator("#play.on").wait_for(state="visible")
-        self.check("touch author tap enters read-only mode", page.evaluate("!!authorMode && !document.getElementById('modal3').classList.contains('on') && __effects.exclude.length===0"),
-                   page.evaluate("({uid:authorMode&&authorMode.uid,writes:__effects.exclude.length})"))
+        page.locator('#libraryAuthor[open]').wait_for(state='visible')
+        self.check('touch author tap enters read-only mode', page.evaluate("!document.getElementById('modal3').classList.contains('on') && __effects.exclude.length===0"),
+                   page.evaluate('({writes:__effects.exclude.length})'))
+
+    def settle_frames(self, count=6):
+        self.page.evaluate("""async n => {
+          for (let i=0;i<n;i++) await new Promise(requestAnimationFrame);
+        }""", count)
+
+    def test_hot_category_windowed_sidebar_scroll_memory_columns_and_search(self):
+        self.page.evaluate("""() => {
+          window.cardBuilds = 0;
+          const original = cardHTML;
+          cardHTML = (...args) => { cardBuilds++; return original(...args); };
+        }""")
+        entries = self.page.evaluate("""() => ({
+          hiddenHotTab: document.querySelectorAll('#tabs [data-tab="hot"]').length,
+          sidebar: [...document.querySelectorAll('#sidebarCatsInner .cat-nav')].map(b=>b.dataset.catKey),
+          tabs: [...document.querySelectorAll('#tabs .tab')].map(b=>b.dataset.tab)
+        })""")
+        self.check("hot has no top tab entry and keeps sidebar category entries",
+                   entries["hiddenHotTab"] == 0 and entries["sidebar"] == ["hot", "other"]
+                   and "hot" not in entries["tabs"], entries)
+
+        def inspect():
+            self.settle_frames()
+            return self.page.evaluate("""() => {
+              const cards=[...document.querySelectorAll('#grid .card')];
+              const visible=cards.filter(c=>{const r=c.getBoundingClientRect();return r.bottom>0&&r.top<innerHeight;});
+              const sec=document.querySelector('#grid .bsec');
+              return {tab:tab,catKey:catKey,alias:ST.hot===CAT_ST[catKey],windowed:!!sec&&sec.classList.contains('windowed'),
+                slots:cards.length,live:cards.filter(c=>c.firstElementChild).length,
+                visible:visible.length,missing:visible.filter(c=>!c.querySelector('.shot-play')).length,
+                builds:cardBuilds,anchor:captureAnchor(),sy:scrollY,
+                cols:sec?getComputedStyle(sec).gridTemplateColumns.split(' ').length:0};
+            }""")
+
+        self.page.locator('#sidebarCatsInner [data-cat-key="hot"]').click()
+        self.page.wait_for_function("document.body.dataset.tab === 'hot' && catKey === 'hot'")
+        first = inspect()
+        self.check("trusted sidebar click enters hot with placeholder slots and nearby live cards",
+                   first["windowed"] and first["alias"] and first["slots"] == 600
+                   and 0 < first["builds"] < 80 and first["visible"] > 0
+                   and first["missing"] == 0 and first["live"] < 80, first)
+        placeholder = self.page.evaluate("""() => {
+          const cards=[...document.querySelectorAll('#grid .card')];
+          const sample=cards[0].getBoundingClientRect(), later=cards[380].getBoundingClientRect();
+          return {sampleFilled:!!cards[0].firstElementChild,laterEmpty:!cards[380].firstElementChild,
+            sampleHeight:sample.height,laterHeight:later.height,laterTop:later.top};
+        }""")
+        self.check("large hot category keeps empty offscreen placeholders at equal row height",
+                   placeholder["sampleFilled"] and placeholder["laterEmpty"]
+                   and placeholder["laterHeight"] > 0
+                   and abs(placeholder["laterHeight"] - placeholder["sampleHeight"]) <= 2, placeholder)
+
+        self.page.evaluate('cardBuilds = 0; mountedCards()[380].scrollIntoView({block:"center"})')
+        deep = inspect()
+        self.check("fast scroll in hot paints visible cards without filling whole batch",
+                   deep["visible"] > 0 and deep["missing"] == 0 and 0 < deep["builds"] < 120
+                   and deep["live"] < 80, deep)
+        saved_hot = deep["anchor"]
+
+        self.page.locator('#sidebarCatsInner [data-cat-key="other"]').click()
+        self.page.wait_for_function("tab === 'hot' && catKey === 'other'")
+        other_top = inspect()
+        self.check("switching category starts from the target category state",
+                   other_top["alias"] and other_top["windowed"] and other_top["sy"] == 0
+                   and other_top["missing"] == 0 and other_top["anchor"]["id"].startswith("500"), other_top)
+        self.page.evaluate('mountedCards()[100].scrollIntoView({block:"center"})')
+        other_deep = inspect()
+        saved_other = other_deep["anchor"]
+        self.check("fast scroll in second category keeps nearby cards live",
+                   other_deep["missing"] == 0 and other_deep["live"] < 80, other_deep)
+
+        self.page.locator('#sidebarCatsInner [data-cat-key="hot"]').click()
+        self.page.wait_for_function("tab === 'hot' && catKey === 'hot'")
+        back_hot = inspect()
+        self.check("returning to hot restores its own row and pixel offset",
+                   back_hot["anchor"]["id"] == saved_hot["id"]
+                   and abs(back_hot["anchor"]["top"] - saved_hot["top"]) <= 1
+                   and back_hot["missing"] == 0, dict(saved=saved_hot, actual=back_hot))
+        self.page.locator('#sidebarCatsInner [data-cat-key="other"]').click()
+        self.page.wait_for_function("tab === 'hot' && catKey === 'other'")
+        back_other = inspect()
+        self.check("returning to second category restores its own row and pixel offset",
+                   back_other["anchor"]["id"] == saved_other["id"]
+                   and abs(back_other["anchor"]["top"] - saved_other["top"]) <= 1
+                   and back_other["missing"] == 0, dict(saved=saved_other, actual=back_other))
+
+        self.page.locator('#sidebarCatsInner [data-cat-key="hot"]').click()
+        self.page.wait_for_function("tab === 'hot' && catKey === 'hot'")
+        self.settle_frames()
+        self.page.locator('#sidebarCatsInner [data-cat-key="hot"]').click()
+        self.settle_frames()
+        reclick = self.page.evaluate("""() => ({sy:scrollY, anchor:captureAnchor(),
+          stateSy:ST.hot.sy, stateAnchor:ST.hot.feedAnchor})""")
+        self.check("clicking the selected category still scrolls back to the top",
+                   reclick["sy"] == 0 and reclick["anchor"]["id"] == "200000000"
+                   and reclick["stateSy"] == 0 and reclick["stateAnchor"] is None, reclick)
+
+        for columns in (8, 4):
+            self.page.evaluate("n => setCols(n, false)", columns)
+            resized = inspect()
+            self.check("changing columns in hot keeps the viewport filled",
+                       resized["cols"] == columns and resized["visible"] > 0
+                       and resized["missing"] == 0 and resized["live"] < 80,
+                       dict(columns=columns, actual=resized))
+
+        self.page.evaluate("""() => {
+          ST.hot.focus = '200000000';
+          const el = paintFocus();
+          el.querySelector('.shot-play').focus({preventScroll:true});
+        }""")
+        self.page.keyboard.press('j')
+        self.settle_frames()
+        moved = self.page.evaluate("""() => ({
+          focus:ST.hot.focus, dom:document.activeElement.closest('#grid .card')?.dataset.id,
+          action:document.activeElement.dataset.action})""")
+        self.check("J moves focus across hot windowed placeholders and loads the target card",
+                   moved["focus"] == "200000001" and moved["dom"] == "200000001"
+                   and moved["action"] == "play", moved)
+
+        self.open_search()
+        self.page.locator("#search").fill("category-only 648")
+        self.wait_search("category-only 648")
+        searched = self.page.evaluate("""() => ({ids:[...document.querySelectorAll('#grid .card')].map(c=>c.dataset.id),
+          q:ST.hot.q, feed:document.getElementById('grid').classList.contains('feed'),
+          missing:[...document.querySelectorAll('#grid .card')].filter(c=>!c.querySelector('.shot-play')).length})""")
+        self.check("search inside hot uses normal filled result cards",
+                   searched["ids"] == ["200000648"] and searched["q"] == "category-only 648"
+                   and not searched["feed"] and searched["missing"] == 0, searched)
+        self.page.locator("#sclr").click()
+        self.settle_frames()
+        cleared = inspect()
+        self.check("clearing hot search returns to the windowed feed",
+                   cleared["windowed"] and cleared["missing"] == 0 and cleared["live"] < 80, cleared)
+
+    def test_hot_category_windowed_hot_reload_preserves_anchor_and_updates_card(self):
+        self.select_tab("hot")
+        self.page.evaluate('mountedCards()[120].scrollIntoView({block:"center"})')
+        self.settle_frames()
+        result = self.page.evaluate("""async () => {
+          const anchorBefore = captureAnchor();
+          const data = {};
+          for (const k of Object.keys(DATA)) data[k] = (DATA[k] || []).map(d => ({...d}));
+          const visibleRow = data.hot.find(d => d.aweme_id === anchorBefore.id);
+          visibleRow.desc = 'hot-reload-visible-marker';
+          const inserted = {...data.hot[0], aweme_id:'299999999', desc:'hot reload inserted'};
+          data.hot = [inserted, ...data.hot];
+          const batches = {};
+          for (const k of Object.keys(BATCHES)) batches[k] = BATCHES[k].map(b => ({
+            name:b.name, q:b.q, part:b.part, parts:b.parts,
+            count:b.count, ids:b.items.map(d=>d.aweme_id)}));
+          batches.hot[0].ids.unshift('299999999');
+          batches.hot[0].count += 1;
+          const cats = JSON.parse(JSON.stringify(CAT_META));
+          applyPayload({build:(dataBuild | 0) + 1, shell:SHELL_VER, snapshot:'hot-reload-fixture',
+            data, batches, cats});
+          for (let i=0;i<3;i++) await new Promise(requestAnimationFrame);
+          const cards=[...document.querySelectorAll('#grid .card')];
+          const visible=cards.filter(c=>{const r=c.getBoundingClientRect();return r.bottom>0&&r.top<innerHeight;});
+          const anchorNode=document.querySelector('#grid .card[data-id="'+anchorBefore.id+'"]');
+          return {
+            anchorBefore, anchorAfter:anchorNode?{id:anchorNode.dataset.id,top:anchorNode.getBoundingClientRect().top}:null,
+            desc:anchorNode?.querySelector('.desc')?.textContent||'',
+            hotRows:DATA.hot.length, firstBatch:BATCHES.hot[0].items.length,
+            hasInserted:!!document.querySelector('#grid .card[data-id="299999999"]'),
+            windowed:document.querySelector('.bsec').classList.contains('windowed'),
+            missing:visible.filter(c=>!c.querySelector('.shot-play')).length,
+            live:cards.filter(c=>c.firstElementChild).length,
+            alias:ST.hot===CAT_ST.hot, tab:ST.hot.batch, builds:dataBuild
+          };
+        }""")
+        self.check("hot reload keeps the visible hot row and updates its card content",
+                   result["anchorBefore"]["id"] == result["anchorAfter"]["id"]
+                   and abs(result["anchorAfter"]["top"] - result["anchorBefore"]["top"]) <= 1
+                   and "hot-reload-visible-marker" in result["desc"]
+                   and result["hotRows"] == 651 and result["firstBatch"] == 601
+                   and result["hasInserted"] and result["windowed"] and result["missing"] == 0
+                   and result["live"] < 80 and result["alias"], result)
+
+    def test_goto_category_while_search_pending_commits_target_once(self):
+        self.page.evaluate("""() => {
+          window.__gotoRenders = 0;
+          const original = render;
+          render = function(...args){ __gotoRenders++; return original.apply(this, args); };
+        }""")
+        self.open_search()
+        self.page.locator("#search").fill("favorite-only 649")
+        self.page.locator('#sidebarCatsInner [data-cat-key="hot"]').click()
+        self.page.wait_for_function("document.body.dataset.tab === 'hot' && catKey === 'hot'")
+        self.page.wait_for_timeout(180)
+        actual = self.page.evaluate("""() => ({
+          renders:__gotoRenders, tab:tab, catKey:catKey, hotQ:ST.hot.q, favQ:ST.fav.q,
+          alias:ST.hot===CAT_ST.hot, input:document.getElementById('search').value,
+          cards:document.querySelectorAll('#grid .card').length,
+          busy:document.getElementById('grid').getAttribute('aria-busy')})""")
+        self.check("sidebar category click from a pending search renders only the target once",
+                   actual["renders"] == 1 and actual["tab"] == "hot" and actual["catKey"] == "hot"
+                   and actual["hotQ"] == "" and actual["favQ"] == "favorite-only 649"
+                   and actual["alias"] and actual["input"] == "" and actual["cards"] == 600
+                   and actual["busy"] == "false", actual)
 
     def test_z_no_pageerrors_or_browser_write_requests(self):
         self.check("all executed scenarios remain free of browser runtime errors", not self.report["pageerrors"],

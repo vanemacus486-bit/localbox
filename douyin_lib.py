@@ -70,6 +70,7 @@ from bridge_paths import DATA, CATEGORIES
 COVERS = DATA / "covers"
 FAILED_LOG = DATA / "covers_failed.json"   # 已知下不动的封面死链（别每次重建都重试）
 OUT = DATA / "Bridge.html"
+DATA_JS = DATA / "Bridge-data.js"   # 热更新载荷：页面原地换数据，不整页 reload
 CATEGORIES_FILE = CATEGORIES  # 用户自定义分类规则（可选）
 STAMP = DATA / "stamp.png"
 LEGACY = ("我的收藏.html", "TikTokBridge.html")
@@ -87,6 +88,10 @@ REASON_LABEL = {
     "manual": "手动移出",
     "status_self_see": "仅自己可见",
     "status_delete": "作者已删",
+    "deleted": "已删除",
+    "aweme_deleted": "已删除",
+    "private": "已设为私密",
+    "aweme_private": "已设为私密",
     "status_friend_see": "仅好友可见",
     "status_review": "审核中",
     "status_prohibit": "已被下架",
@@ -247,7 +252,7 @@ FINGER = DATA / "build_fingerprint.json"
 
 def maybe_skip(force=False):
     """Bridge.html 已在、指纹没变、没强制 → 跳过重建（不碰 stamp，页面不刷）。"""
-    if force or not OUT.exists():
+    if force or not OUT.exists() or not DATA_JS.exists():
         return False
     fp = fingerprint()
     try:
@@ -650,9 +655,10 @@ def fetch_covers(rows, workers=6):
                 _time.sleep(sl)
             try:
                 from bridge_security import download_cover
+                from cover_optimize import store_cover_download
                 content = download_cover(requests.get, r["cover"], impersonate="chrome",
                                          timeout=25, proxies=net_gate.curl_proxies())
-                p.write_bytes(content)
+                store_cover_download(p, content)
                 return None
             except Exception as e:
                 err = "{} {}".format(type(e).__name__, e)
@@ -700,6 +706,41 @@ def fetch_covers(rows, workers=6):
 
 
 HTML = load_template()
+
+
+def shell_version(template):
+    """「壳」版本：模板里已经内联了 CSS/JS，所以它变 = 页面代码变了。
+
+    数据（DATA/BATCHES/CATS）是占位符注入的，不影响这个值。页面拿它跟
+    Bridge-data.js 里的 shell 对比：一样就原地换数据，不一样才整页重载。
+    """
+    return hashlib.sha1(template.encode("utf-8")).hexdigest()[:12]
+
+
+SHELL = shell_version(HTML)
+
+
+def _publish_text(path, text):
+    """Readers see the old file or the complete new one, including during a rule rebuild."""
+    import tempfile
+    import time
+    stream = tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent,
+                                         prefix=path.name + '.', suffix='.tmp', delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(text)
+        for attempt in range(8):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError:
+                # Windows readers can temporarily hold a file without delete sharing.
+                if attempt == 7:
+                    raise
+                time.sleep(.025 * (attempt + 1))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -780,11 +821,16 @@ def main():
         data["hot"] = cats.get(CAT_ORDER[0], [])
         meta["hot"] = _meta(cat_batches.get(CAT_ORDER[0], []))
 
-    from bridge_security import render_page
+    from bridge_security import html_json, render_page
+    # 热更新载荷：页面看到 stamp 变了只加载这个小脚本，把 DATA/IDX/BATCHES 就地换掉，
+    # 不再整页 reload。先写它再写页面 —— 页面写失败时 stamp 不动，页面不会去加载半份数据。
+    payload = {"build": build, "shell": SHELL, "snapshot": snapshot,
+               "data": data, "batches": meta, "cats": cat_info}
+    _publish_text(DATA_JS, "window.__BRIDGE_DATA=" + html_json(payload) + ";\n")
     html = render_page(HTML, data=data, batches=meta, cats=cat_info,
                        protocol=PROTOCOL, build=build, snapshot=snapshot,
-                       favicon=FAVICON, mark=MARK_SVG)
-    OUT.write_text(html, encoding="utf-8")
+                       favicon=FAVICON, mark=MARK_SVG, shell=SHELL)
+    _publish_text(OUT, html)
     write_stamp(build)                   # 只在这时候动 stamp：页面靠它判断"该刷新了"
     try:
         FINGER.write_text(json.dumps(fingerprint()), encoding="utf-8")

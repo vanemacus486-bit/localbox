@@ -6,6 +6,7 @@ import time
 import importlib
 from urllib.parse import parse_qs, urlsplit
 import bridge_maintenance
+import bridge_personal
 from http.server import BaseHTTPRequestHandler
 from bridge_local_http import LocalBoundary, BoundedHTTPServer
 from bridge_accounts import Manager, Registry, prepare_page
@@ -45,6 +46,9 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
             if len(accounts) != 1 or not accounts[0]:
                 raise ValueError('必须指定页面账号')
             return bridge_maintenance.progress(manager, accounts[0]), 200
+        result = bridge_personal.dispatch(manager, method, self.path, payload)
+        if result is not None:
+            return result
         for name in ('bridge_maintenance', 'bridge_library_api', 'bridge_playback_state'):
             try:
                 module = importlib.import_module(name)
@@ -80,7 +84,18 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
         if not self._local_request() or not self._authorized():
             return
         try:
-            payload = self._payload()
+            route = urlsplit(self.path).path
+            if route in bridge_personal.ROUTES:
+                limit = (bridge_personal.MAX_SAVE_BODY if route == '/personal/save'
+                         else bridge_personal.MAX_CONTROL_BODY)
+                try:
+                    payload = self._payload(max_body=limit)
+                except OverflowError:
+                    return self._send({'ok': False, 'error': 'payload_too_large'}, 413)
+                except (ValueError, RecursionError):
+                    return self._send({'ok': False, 'error': 'invalid_request'}, 400)
+            else:
+                payload = self._payload()
             manager = self.server.manager
             dispatched = self._dispatch('POST', payload)
             if dispatched is not None:
@@ -126,6 +141,7 @@ def main():
     manager = Manager(Registry(HOME))
     server.manager = manager
     try:
+        bridge_personal.recover_pending(manager.registry)
         account = manager.registry.account()
         prepare_page(manager.registry)
         if account and account['id'] != 'legacy':

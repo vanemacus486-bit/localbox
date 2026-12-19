@@ -167,6 +167,14 @@ class PreparationCacheTests(unittest.TestCase):
         self.assertIn('queueMicrotask(initAccounts);', text)
         self.assertTrue(self.cache.exists())
 
+    def test_stale_progress_markers_are_cleared_before_page_use(self):
+        self.prepare()
+        for name in ('progress.png', 'progress.json', 'progress.tmp.png', '.progress-old.tmp'):
+            (self.data / name).write_bytes(b'stale')
+        with patch('refresh_bridge_page.refresh', side_effect=AssertionError('cache hit')):
+            self.prepare()
+        self.assertEqual(list(self.data.glob('*progress*')), [])
+
     def test_missing_page_regenerates_and_lock_remains_enforced(self):
         self.page.unlink()
         self.prepare()

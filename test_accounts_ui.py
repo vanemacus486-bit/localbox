@@ -190,7 +190,7 @@ def main():
                     state_is('请选择账号')
                     check('cold install opens the local library without a modal or account command',page.locator('#account-guide').is_hidden() and not commands)
                     page.evaluate('updBtn.click()')
-                    check('an explicit update can open the guide on cold install',page.locator('#account-guide-title').inner_text()=='欢迎使用 Bridge' and page.locator('#account-guide').is_visible())
+                    check('an explicit update can open the guide on cold install',page.locator('#account-guide-title').inner_text()=='欢迎使用 Local Box' and page.locator('#account-guide').is_visible())
                     check('guide distinguishes hidden/private from network failure','网络或登录失败' in page.locator('#account-guide-notice').inner_text())
                     check('new account CTA uses visible token styling',page.locator('#account-guide-login').evaluate("el=>{const s=getComputedStyle(el);return parseFloat(s.paddingLeft)>=12&&s.backgroundColor!=='rgba(0, 0, 0, 0)'&&s.borderTopStyle==='solid'}"))
                     check('unverified account uses yellow sync status',page.get_attribute('#syncStatus','data-state')=='warning')
@@ -209,6 +209,8 @@ def main():
                     check('expired login is recoverable and creates no account',registry.load()['accounts']==[])
                     scenario(fail_sync=True)
                     page.click('#account-guide-login');wait_task('failed','sync');state_is('网络中断')
+                    # The worker can publish the network error one poll before the manager exits.
+                    page.wait_for_selector('#account-guide-status[data-state="failed"]')
                     aid=registry.load()['active']
                     check('successful synthetic QR automatically starts full sync',bool(aid) and (registry.base(aid)/'.browser-profile/synthetic-profile').read_text()=='A')
                     check('login success remains visible independently after sync failure',
@@ -267,8 +269,8 @@ def main():
                     page.fill('#setsearch','账号')
                     check('account search selects renamed account pane',page.locator('#set .pane.on h3').all_text_contents()==['账号'])
                     page.fill('#setsearch','');page.click('#setnav [data-pane="misc"]')
-                    check('maintenance contains only removed items with original ledger controls',
-                          page.locator('#set .pane.on h3').all_text_contents()==['已移出（分类）'] and
+                    check('maintenance includes personal data and the original ledger controls',
+                          page.locator('#set .pane.on h3').all_text_contents()==['已移出（分类）', '个人数据'] and
                           page.locator('#excsum').is_visible() and page.locator('#exclist').count()==1)
                     page.wait_for_timeout(300)
                     page.screenshot(path=str(out/('native-settings-maintenance.png' if args.desktop else 'browser-settings-maintenance.png')))

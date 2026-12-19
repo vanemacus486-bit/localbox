@@ -408,6 +408,30 @@ class ProgressTests(Fixture):
         self.structured(state='failed', stage=5, error='session_expired')
         self.assertEqual(maintenance.progress(self.manager, A)['progress']['error'], 'session_expired')
 
+    def test_rebuild_progress_is_visible_when_current_and_not_stale_login(self):
+        self.structured(stage=4, state='running', count=12, elapsed_seconds=3)
+        atomic_json(self.registry.base(A) / 'douyin_data' / 'account-sync.json',
+                    {'kind': 'favorites', 'state': 'failed', 'received': 9})
+        self.manager.task = {'id': 'r1', 'account': A, 'kind': 'rebuild', 'state': 'running'}
+        result = maintenance.progress(self.manager, A)['progress']
+        self.assertEqual(result['state'], 'running')
+        self.assertEqual(result['stage'], 'rebuild')
+        self.assertEqual(result['count'], 12)
+        (self.registry.base(A) / 'douyin_data' / 'progress.json').unlink()
+        self.assertEqual(maintenance.progress(self.manager, A)['progress'], {})
+        self.manager.task['kind'] = 'login'
+        self.structured(stage=2, state='running')
+        self.assertEqual(maintenance.progress(self.manager, A)['progress'], {})
+
+    def test_stale_complete_marker_does_not_mask_failed_or_cancelled_work(self):
+        self.structured(stage=0, state='complete', count=0)
+        self.manager.task = {'account': A, 'kind': 'sync', 'state': 'failed', 'code': 'incomplete'}
+        self.assertEqual(maintenance.progress(self.manager, A)['progress'], {})
+        self.manager.task['state'] = 'cancelled'
+        self.assertEqual(maintenance.progress(self.manager, A)['progress'], {})
+        self.manager.task = {'account': A, 'kind': 'rebuild', 'state': 'failed'}
+        self.assertEqual(maintenance.progress(self.manager, A)['progress'], {})
+
     def test_actual_dual_writer_json_and_png_in_temp_dir(self):
         import bridge_progress
         data = self.registry.base(A) / 'douyin_data'

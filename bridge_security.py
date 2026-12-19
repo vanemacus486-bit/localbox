@@ -4,7 +4,7 @@ import re
 from urllib.parse import urlsplit
 
 
-_RUNTIME_TOKEN = re.compile(r"__(?:DATA|BATCHES|CATS|PROTOCOL|BUILD|SNAPSHOT|FAVICON|MARK)__")
+_RUNTIME_TOKEN = re.compile(r"__(?:DATA|BATCHES|CATS|PROTOCOL|BUILD|SHELL|SNAPSHOT|FAVICON|MARK)__")
 
 
 def html_json(value):
@@ -16,11 +16,12 @@ def html_json(value):
     return text
 
 
-def render_page(template, *, data, batches, cats, protocol, build, snapshot, favicon, mark):
+def render_page(template, *, data, batches, cats, protocol, build, snapshot, favicon, mark,
+                shell=""):
     """Substitute original template tokens once; inserted data is never re-scanned."""
     values = {"DATA": html_json(data), "BATCHES": html_json(batches),
               "CATS": html_json(cats), "PROTOCOL": html_json(protocol),
-              "BUILD": str(int(build)), "SNAPSHOT": snapshot,
+              "BUILD": str(int(build)), "SHELL": html_json(shell), "SNAPSHOT": snapshot,
               "FAVICON": favicon, "MARK": mark}
     return _RUNTIME_TOKEN.sub(lambda m: values[m.group()[2:-2]], template)
 

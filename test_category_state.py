@@ -45,7 +45,7 @@ with sync_playwright() as pw:
  r=p.evaluate('''()=>{window.__reloads=0;playMedia=()=>{};ensurePreload=()=>{};setTab('hot');openPlay(DATA.hot[0].aweme_id);const NativeImage=Image;window.Image=class{constructor(){this.naturalWidth=101;this.naturalHeight=100;}set src(v){if(this.onload)this.onload();}};finishUpdate();window.Image=NativeImage;return {reloads:window.__reloads,playing:playBox.classList.contains('on')}}''')
  record('update completion defers reload while player is open',r['playing'] and r['reloads']==0,r)
  reset()
- r=p.evaluate('''()=>{window.__reloads=0;setTab('hot');switchCatKey('other');setBatch(2);const NativeImage=Image;window.Image=class{constructor(){this.naturalWidth=101;this.naturalHeight=100;}set src(v){if(this.onload)this.onload();}};finishUpdate();window.Image=NativeImage;return {reloads:window.__reloads,spot:JSON.parse(sessionStorage.getItem(SPOT)||'null')}}''')
+ r=p.evaluate('''async()=>{window.__reloads=0;setTab('hot');switchCatKey('other');setBatch(2);const NativeImage=Image;window.Image=class{constructor(){this.naturalWidth=101;this.naturalHeight=100;}set src(v){if(this.onload)this.onload();}};lastAct=0;finishUpdate();window.Image=NativeImage;await new Promise(r=>setTimeout(r,300));return {reloads:window.__reloads,spot:JSON.parse(sessionStorage.getItem(SPOT)||'null')}}''')
  record('update completion saves subcategory position before reload',r['reloads']==1 and r.get('spot') and r['spot']['catKey']=='other' and r['spot']['batch']==2,r)
  for uid,expected,label in [('uid-A',['a','c'],'UID merges renamed author without same-name collision'),('', ['d','e'],'missing UID matches only missing UID and same name')]:
   reset()

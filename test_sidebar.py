@@ -26,8 +26,23 @@ def exercise_sidebar(page):
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.reload(wait_until='load')
     page.wait_for_selector('#librarySidebar')
-    check('five ordered original tabs', page.locator('#tabs .tab').evaluate_all(
-        "els => els.map(x=>x.dataset.tab)") == ['fav', 'hot', 'like', 'bin', 'follow'])
+    check('nav order fav/like/follow/recent/clips in #tabs',
+          page.locator('#librarySidebar #tabs .tab').evaluate_all(
+              "els => els.map(x=>x.dataset.tab)") == ['fav', 'like', 'follow', 'recent', 'clips'])
+    check('bin moved to sidebar-bottom, above settings',
+          page.locator('#librarySidebar .sidebar-bottom .tab').evaluate_all(
+              "els => els.map(x=>x.dataset.tab)") == ['bin']
+          and page.evaluate("""() => {
+            const bin = document.querySelector('.sidebar-bottom .tab[data-tab="bin"]');
+            const set = document.getElementById('setopen');
+            return !!bin && bin.getBoundingClientRect().bottom <= set.getBoundingClientRect().top;
+          }"""))
+    check('sidebar-cats title row carries the ＋ new-category button',
+          page.locator('#sidebarCatsAdd').is_visible())
+    page.click('#sidebarCatsAdd')
+    check('＋ opens the new category rule panel',
+          page.locator('#catrule').evaluate("e => e.classList.contains('on')"))
+    page.keyboard.press('Escape')
     check('all controls occur once', page.evaluate("""() =>
       ['searchBtn','setopen','upd','updfull','tabs','sidebarClose','sidebarOpen'].every(id=>
         document.querySelectorAll('#'+id).length===1)"""))
@@ -49,8 +64,8 @@ def exercise_sidebar(page):
         css('#grid').columnGap==='20px' && css('#grid').rowGap==='24px' && css('.desc').lineHeight==='24px';
     }"""))
     check('sync options hidden initially', not page.locator('#upd').is_visible() and not page.locator('#updfull').is_visible())
-    check('current-view toolbar hierarchy', page.evaluate("document.getElementById('viewTitle').textContent==='收藏' && getComputedStyle(document.getElementById('where')).fontSize==='12px' && document.getElementById('older').getBoundingClientRect().width===24 && document.getElementById('older').getBoundingClientRect().left-document.getElementById('newer').getBoundingClientRect().right===4"))
-    check('tab counts use tabular dim right-aligned numerals', page.evaluate("['n-fav','n-hot','n-like'].every(id=>{const s=getComputedStyle(document.getElementById(id));return s.fontVariantNumeric==='tabular-nums'&&s.textAlign==='right'&&s.opacity==='0.35';})"))
+    check('current-view toolbar hierarchy', page.evaluate("document.getElementById('viewTitle').textContent==='收藏' && getComputedStyle(document.getElementById('where')).fontSize==='12px' && document.getElementById('older').getBoundingClientRect().width===26 && document.getElementById('older').getBoundingClientRect().left-document.getElementById('newer').getBoundingClientRect().right===2"))
+    check('tab counts use tabular dim right-aligned numerals', page.evaluate("['n-fav','n-like','n-recent'].every(id=>{const s=getComputedStyle(document.getElementById(id));return s.fontVariantNumeric==='tabular-nums'&&s.textAlign==='right'&&s.opacity==='0.35';})"))
     page.hover('#tabs [data-tab="like"]');page.wait_for_timeout(180)
     check('tab counts brighten on hover', page.locator('#n-like').evaluate("e=>getComputedStyle(e).opacity==='0.7'"))
     page.mouse.move(1000,500)
@@ -59,10 +74,15 @@ def exercise_sidebar(page):
     for state in ['ready','warning','error']:
         page.evaluate("state=>setSyncStatus(state,'测试状态')",state)
         check('sync status '+state, page.get_attribute('#syncStatus','data-state')==state and page.get_attribute('#syncToggle','aria-label')=='同步：测试状态')
-    for tab in ['hot', 'like', 'bin', 'follow', 'fav']:
-        page.click('#tabs [data-tab="'+tab+'"]')
+    for tab in ['like', 'bin', 'follow', 'recent', 'clips', 'fav']:
+        page.click('#librarySidebar .tab[data-tab="' + tab + '"]')
         check('tab '+tab+' retains original handler', page.get_attribute('body', 'data-tab') == tab)
-        check('view title follows '+tab, page.locator('#viewTitle').inner_text()=={'hot':'筛选','like':'喜欢','bin':'回收','follow':'关注','fav':'收藏'}[tab])
+        check('view title follows '+tab, page.locator('#viewTitle').inner_text() ==
+              {'like':'喜欢','bin':'回收','follow':'关注','recent':'观看历史','clips':'收藏夹','fav':'收藏'}[tab])
+    page.click('#librarySidebar .cat-nav[data-cat-key="hot"]')
+    check('category click enters filter view',
+          page.get_attribute('body', 'data-tab') == 'hot'
+          and page.locator('#viewTitle').inner_text() == '筛选')
     page.click('#searchBtn')
     check('search focuses original input', page.locator('#search').evaluate('e=>e===document.activeElement'))
     page.locator('#search').fill('fixture-author-49')

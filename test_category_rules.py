@@ -159,7 +159,7 @@ def ui_checks():
             page.evaluate(FAKE_FETCH, FAKE_CATS)
 
         reset()
-        page.click('.tab[data-tab=hot]')
+        page.click('.cat-nav[data-cat-key=hot]')
         page.wait_for_selector('#catTabs:not([hidden])')
 
         # 1) 工具按钮在分类子标签那一行里，且在标签右侧
@@ -233,7 +233,7 @@ def ui_checks():
                bool(dels) and dels[-1]['body']['id'] == new_id,
                dict(body=dels[-1]['body'] if dels else None))
 
-        # 7) BUG 回归：点开搜索、焦点离开输入框后 Esc 仍然能关掉
+        # 搜索框已常显。失焦后 Esc 仍须清空查询、退出搜索态，并保留输入入口。
         reset()
         page.click('#searchBtn')
         page.fill('#search', 'fixture')
@@ -244,9 +244,9 @@ def ui_checks():
         after = page.evaluate("""({q: ST[tab].q, value: document.getElementById('search').value,
                                   searching: document.getElementById('bar').classList.contains('searching'),
                                   display: getComputedStyle(document.querySelector('.searchline')).display})""")
-        record('Escape closes the search row even when focus left the input',
+        record('Escape clears the query after blur and keeps the persistent search input visible',
                after['q'] == '' and after['value'] == '' and after['searching'] is False
-               and after['display'] == 'none',
+               and page.locator('#search').is_visible(),
                after)
 
         # 8) 输入框还有焦点时 Esc 也关（原来的路径别退化）

@@ -6,8 +6,6 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
@@ -134,7 +132,6 @@ internal sealed class BridgeForm : Form
     private readonly HttpClient http;
     private readonly Label startupStatus = new Label();
     private readonly Panel splash = new Panel();
-    private readonly SplashView splashArt = new SplashView();
     private string htmlPath = Path.Combine(BridgeApp.Root, "douyin_data", "Bridge.html");
     private Process accountProcess;
     private ResolverJob accountJob;
@@ -151,6 +148,7 @@ internal sealed class BridgeForm : Form
     private bool smokeRunning;
     private bool fullScreen;
     private Rectangle captionRestoreBounds;
+    private Padding savedPadding;
     private FormBorderStyle savedBorder;
     private FormWindowState savedState;
     private Rectangle savedBounds;
@@ -168,27 +166,22 @@ internal sealed class BridgeForm : Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "Local Box";
-        BackColor = Color.FromArgb(13, 13, 15);
+        BackColor = Color.FromArgb(11, 11, 12);
         Padding = new Padding(3, 0, 3, 3);
         ClientSize = new Size(1200, 760);
         MinimumSize = new Size(900, 640);
         StartPosition = FormStartPosition.CenterScreen;
+        // Plain dark backdrop with one status line: no opening animation or fade.
         splash.Dock = DockStyle.Fill;
         splash.BackColor = Color.FromArgb(11, 11, 12);
-        startupStatus.Dock = DockStyle.Bottom;
-        startupStatus.Height = 86;
+        startupStatus.Dock = DockStyle.Fill;
         startupStatus.BackColor = Color.FromArgb(11, 11, 12);
         startupStatus.TextAlign = ContentAlignment.MiddleCenter;
         startupStatus.ForeColor = Color.FromArgb(148, 148, 152);
         startupStatus.Font = new Font("Microsoft YaHei UI", 10.5F);
         startupStatus.Text = "正在启动…";
-        // Fill first, then the docked status line: docking runs from the newest
-        // control upward, so the status strip claims its height before the art fills.
-        splashArt.Dock = DockStyle.Fill;
-        splash.Controls.Add(splashArt);
         splash.Controls.Add(startupStatus);
         Controls.Add(splash);
-        splashArt.Animate(true);
         ResumeLayout(false);
         string iconPath = Path.Combine(BridgeApp.Root, "assets", "LocalBox.ico");
         if (File.Exists(iconPath))
@@ -341,6 +334,8 @@ internal sealed class BridgeForm : Form
             Controls.Add(web);
             splash.BringToFront();
             await web.EnsureCoreWebView2Async(environment);
+            // Match the dark page backdrop before the first paint to avoid a white frame.
+            web.DefaultBackgroundColor = Color.FromArgb(11, 11, 12);
             closingToken.Token.ThrowIfCancellationRequested();
             web.CoreWebView2.Settings.IsNonClientRegionSupportEnabled = true;
             web.CoreWebView2.NavigationStarting += OnNavigationStarting;
@@ -386,7 +381,6 @@ internal sealed class BridgeForm : Form
         if (closing || closingToken.IsCancellationRequested) return;
         if (BridgeApp.Smoke) { Report(ex, true); return; }
         splash.Visible = true;
-        splashArt.Animate(true);
         startupStatus.Visible = true;
         startupStatus.Text = "启动未完成。\n本地资料仍然保留，请重试。";
         splash.BringToFront();
@@ -777,6 +771,8 @@ internal sealed class BridgeForm : Form
             fullScreen = requested;
             if (requested)
             {
+                savedPadding = Padding;
+                Padding = Padding.Empty;
                 savedBorder = FormBorderStyle;
                 savedState = WindowState;
                 savedBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
@@ -788,6 +784,7 @@ internal sealed class BridgeForm : Form
             else
             {
                 WindowState = FormWindowState.Normal;
+                Padding = savedPadding;
                 FormBorderStyle = savedBorder;
                 Bounds = savedBounds;
                 WindowState = savedState;
@@ -801,7 +798,6 @@ internal sealed class BridgeForm : Form
         if (e.IsSuccess)
         {
             splash.Visible = false;
-            splashArt.Animate(false);
             if (web != null) web.BringToFront();
             PublishWindowState();
         }
@@ -1181,166 +1177,5 @@ window.__bridgeSmokeResult = null;
         internal static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
         [DllImport("user32.dll")]
         internal static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
-    }
-}
-
-// Brand-free opening animation: rotating light rings around a breathing core,
-// a slow orbiting dot trail, a sweeping highlight, and a fade-in wordmark.
-internal sealed class SplashView : Control
-{
-    private const int FrameInterval = 33;               // ~30 fps; cheap while loading
-    private readonly System.Windows.Forms.Timer frames = new System.Windows.Forms.Timer();
-    private readonly Stopwatch clock = Stopwatch.StartNew();
-    private string wordmark = "本地资料库";
-    private string caption = "喜欢与收藏，都在本地";
-
-    internal SplashView()
-    {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-            ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        BackColor = Color.FromArgb(11, 11, 12);
-        frames.Interval = FrameInterval;
-        frames.Tick += delegate { Invalidate(); };
-    }
-
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        // Only burn frames while the animation is actually on screen.
-        if (Visible) frames.Start();
-    }
-
-    // The parent panel is what gets hidden on navigation, and WinForms does not
-    // raise VisibleChanged on children for that, so the host drives this explicitly.
-    internal void Animate(bool on)
-    {
-        if (on && IsHandleCreated && Visible) frames.Start();
-        else frames.Stop();
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) frames.Dispose();
-        base.Dispose(disposing);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        Graphics g = e.Graphics;
-        Rectangle area = ClientRectangle;
-        if (area.Width <= 0 || area.Height <= 0) return;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        double t = clock.Elapsed.TotalSeconds;
-        // Fade everything in over the first half second so the window opens softly.
-        double fade = Math.Min(1.0, t / 0.55);
-        if (fade <= 0) return;
-        float dpi = g.DpiY / 96f;
-        float cx = area.Width / 2f;
-        float cy = area.Height * 0.44f;
-        float scale = Math.Min(area.Width, area.Height) / 760f;
-        scale = Math.Max(0.55f, Math.Min(1.15f, scale)) * dpi;
-        DrawGlow(g, cx, cy, scale, fade);
-        DrawOrbit(g, cx, cy, scale, fade, t);
-        DrawRings(g, cx, cy, scale, fade, t);
-        DrawCore(g, cx, cy, scale, fade, t);
-        DrawText(g, cx, area, scale, fade, t);
-    }
-
-    private static Color Ink(int alpha) { return Color.FromArgb(alpha, 255, 255, 255); }
-
-    private void DrawGlow(Graphics g, float cx, float cy, float scale, double fade)
-    {
-        // A few soft, wide ellipses read as a halo without a costly radial brush.
-        for (int i = 3; i >= 1; i--)
-        {
-            float radius = 130f * scale * i * 1.35f;
-            int alpha = (int)(fade * (4 + 3 * (4 - i)));
-            using (SolidBrush brush = new SolidBrush(Ink(alpha)))
-                g.FillEllipse(brush, cx - radius, cy - radius, radius * 2f, radius * 2f);
-        }
-    }
-
-    private void DrawRings(Graphics g, float cx, float cy, float scale, double fade, double t)
-    {
-        float baseRadius = 74f * scale;
-        // (radius factor, sweep degrees, seconds per turn, direction, peak alpha)
-        float[] radius = { 1f, 1.34f, 0.68f };
-        float[] sweep = { 128f, 96f, 168f };
-        float[] speed = { 1.55f, 2.1f, 3.2f };
-        float[] direction = { 1f, -1f, 1f };
-        int[] peak = { 214, 120, 92 };
-        float[] width = { 3.4f, 2.2f, 1.6f };
-
-        for (int i = 0; i < radius.Length; i++)
-        {
-            float r = baseRadius * radius[i];
-            float angle = (float)(t * speed[i] * 360.0 / 6.0) * direction[i];
-            // Each ring eases in slightly after the one before it.
-            double local = Math.Max(0.0, Math.Min(1.0, (fade - i * 0.12) / 0.75));
-            int alpha = (int)(peak[i] * local);
-            if (alpha <= 0) continue;
-            RectangleF box = new RectangleF(cx - r, cy - r, r * 2f, r * 2f);
-            using (Pen pen = new Pen(Ink(alpha), width[i] * scale))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                g.DrawArc(pen, box, angle, sweep[i]);
-                // A dimmer trailing arc keeps the rotation legible.
-                g.DrawArc(pen, box, angle + sweep[i] + 22f, sweep[i] * 0.55f);
-            }
-        }
-    }
-
-    private void DrawOrbit(Graphics g, float cx, float cy, float scale, double fade, double t)
-    {
-        float radius = 74f * scale * 1.72f;
-        int count = 10;
-        for (int i = 0; i < count; i++)
-        {
-            double angle = t * 0.9 + i * 2.0 * Math.PI / count;
-            double wave = (Math.Sin(t * 2.0 + i * 0.7) + 1.0) / 2.0;
-            float size = (1.3f + 1.7f * (float)wave) * scale;
-            int alpha = (int)(fade * (40 + 90 * wave));
-            float x = cx + (float)Math.Cos(angle) * radius;
-            float y = cy + (float)Math.Sin(angle) * radius;
-            using (SolidBrush brush = new SolidBrush(Ink(alpha)))
-                g.FillEllipse(brush, x - size, y - size, size * 2f, size * 2f);
-        }
-    }
-
-    private void DrawCore(Graphics g, float cx, float cy, float scale, double fade, double t)
-    {
-        double breathe = 1.0 + 0.085 * Math.Sin(t * 2.3);
-        float radius = 74f * scale * 0.24f * (float)breathe;
-        using (SolidBrush halo = new SolidBrush(Ink((int)(fade * 26))))
-            g.FillEllipse(halo, cx - radius * 2.5f, cy - radius * 2.5f, radius * 5f, radius * 5f);
-        using (SolidBrush body = new SolidBrush(Ink((int)(fade * 232))))
-            g.FillEllipse(body, cx - radius, cy - radius, radius * 2f, radius * 2f);
-        using (SolidBrush glint = new SolidBrush(Color.FromArgb((int)(fade * 150), 11, 11, 12)))
-            g.FillEllipse(glint, cx - radius * 0.42f, cy - radius * 0.42f, radius * 0.84f, radius * 0.84f);
-    }
-
-    private void DrawText(Graphics g, float cx, Rectangle area, float scale, double fade, double t)
-    {
-        // Wordmark eases in a touch after the rings, then holds steady.
-        double local = Math.Max(0.0, Math.Min(1.0, (fade - 0.25) / 0.75));
-        if (local <= 0) return;
-        float baseY = area.Height * 0.44f + 150f * scale;
-        using (Font face = new Font("Microsoft YaHei UI", 21f, FontStyle.Regular, GraphicsUnit.Point))
-        using (Font small = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point))
-        using (StringFormat centered = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
-        {
-            int alpha = (int)(local * 236);
-            using (SolidBrush ink = new SolidBrush(Ink(alpha)))
-                g.DrawString(wordmark, face, ink,
-                    new RectangleF(cx - area.Width, baseY, area.Width * 2f, face.Height * 1.6f), centered);
-
-            // A slow shimmer crosses the caption, hinting that work is in progress.
-            int wave = (int)((Math.Sin(t * 1.8) + 1.0) / 2.0 * 40);
-            using (SolidBrush dim = new SolidBrush(Ink((int)(local * (58 + wave)))))
-                g.DrawString(caption, small, dim,
-                    new RectangleF(cx - area.Width, baseY + face.Height * 1.30f, area.Width * 2f, small.Height * 2f), centered);
-        }
     }
 }

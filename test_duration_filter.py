@@ -166,14 +166,17 @@ class DurationUITests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("hitAll('').length"), 650)
         self.assertEqual(self.page.evaluate("ST.like.duration"), "medium")
         self.choose("all")
+        # 贯通视图：清掉筛选后回到离开前那一批（批头贴顶栏下沿）。
+        # 上下文段（前一批 / 后两批）也会挂上，所以已挂卡片数 >= 当前批条数。
         self.assertEqual(self.page.evaluate("ST.like.batch"), 2)
-        self.assertEqual(self.page.locator('#grid .card').count(), 250)
+        self.assertGreaterEqual(self.page.locator('#grid .card').count(), 250)
         self.assertFalse(self.page.locator('#spager').is_visible())
         self.assertFalse(self.page.locator('#newer').is_disabled())
 
     def test_full_playback_pool_sequence_roam_and_page_independence(self):
+        # 筛选态：播放池 = 命中结果（跨批、不分页），和原来一致
         self.choose("medium")
-        result = self.page.evaluate("""() => {
+        filtered = self.page.evaluate("""() => {
           const list=playList(), first=list[0].aweme_id;
           const nx=nextForPlay(list[299].aweme_id);
           const back=prevForPlay(list[300].aweme_id);
@@ -189,8 +192,24 @@ class DurationUITests(unittest.TestCase):
             back:back.id===list[299].aweme_id,terminal:terminal===null,
             fullRandom,same:chosen.id===same.id,batch:ST.like.batch};
         }""")
-        self.assertEqual(result, dict(size=650, visible=300, cross=True, back=True,
-                                      terminal=True, fullRandom=True, same=True, batch=0))
+        self.assertEqual(filtered, dict(size=650, visible=300, cross=True, back=True,
+                                        terminal=True, fullRandom=True, same=True, batch=0))
+        # 清筛选回到贯通视图：播放池 = 当前视图全部批次（页面就是这一条长河），可跨批续播
+        self.choose("all")
+        feed = self.page.evaluate("""() => {
+          setMode('seq');   // 上一步切过漫游；跨批续播要在顺序模式下看
+          const bs = BATCHES[viewKey()], a = bs[0].items;
+          const nx = nextForPlay(a[a.length-1].aweme_id);
+          return {pool: playList().length, batches: bs.length,
+            all: bs.reduce((n,b)=>n+b.items.length,0),
+            crossId: nx && nx.id, crossBatch: nx && nx.batch,
+            firstOfSecond: bs[1].items[0].aweme_id,
+            terminal: nextForPlay(bs[bs.length-1].items.slice(-1)[0].aweme_id) === null};
+        }""")
+        self.assertEqual(feed["pool"], feed["all"])
+        self.assertEqual(feed["crossId"], feed["firstOfSecond"])
+        self.assertEqual(feed["crossBatch"], 1)
+        self.assertTrue(feed["terminal"])
 
     def test_condition_change_keeps_current_playback_and_replaces_next_pool(self):
         result = self.page.evaluate("""() => {
@@ -243,7 +262,7 @@ class DurationUITests(unittest.TestCase):
                 route.fallback()
         self.context.route("**/*", local_media)
         self.page.evaluate("playMedia=__realPlayMedia; ensurePreload=__realEnsurePreload")
-        self.page.click('#grid .card:first-child .desc')
+        self.page.click('#grid .card >> nth=0 >> .desc')
         self.page.wait_for_function("curVideo() && curVideo().readyState>=2 && !curVideo().paused && curVideo().currentTime>0.1")
         self.page.evaluate("""() => {
           window.__current=curVideo(); __current.loop=true;
@@ -264,7 +283,7 @@ class DurationUITests(unittest.TestCase):
 
     def test_independent_tabs_categories_and_memory_only(self):
         self.choose("medium")
-        self.page.click('#tabs [data-tab="hot"]')
+        self.page.click('#sidebarCatsInner .cat-nav[data-cat-key="hot"]')
         self.choose("long")
         self.page.click('#catTabs [data-key="other"]')
         self.assertEqual(self.page.evaluate("ST.hot.duration"), "all")

@@ -25,7 +25,9 @@ def grid_state(page):
       columns:getComputedStyle(document.getElementById('grid')).gridTemplateColumns.split(/\\s+/).length,
       tracks:getComputedStyle(document.getElementById('grid')).gridTemplateColumns,
       active:document.querySelector('#colseg button.on')?.dataset.cols,
-      cards:document.querySelectorAll('#grid .card').length
+      cards:document.querySelectorAll('#grid .card').length,
+      tracks:(()=>{const s=document.querySelector('#grid .bsec');
+        return s?getComputedStyle(s).gridTemplateColumns.split(/\\s+/).length:0})()
     })''')
 
 
@@ -43,24 +45,28 @@ with sync_playwright() as pw:
         for n in [4,5,6,8]:
             page.locator(f'#colseg button[data-cols="{n}"]').click()
             state = grid_state(page)
-            check(f'{width}px click {n} columns', state['columns']==n and state['selected']==str(n) and state['stored']==str(n) and state['active']==str(n), state)
+            check(f'{width}px click {n} columns', state['tracks']==n and state['selected']==str(n) and state['stored']==str(n) and state['active']==str(n), state)
         page.click('#setclose')
     page.set_viewport_size({'width':1200,'height':760})
     page.click('#setopen')
     page.locator('#colseg button[data-cols="6"]').click()
     page.click('#setclose')
-    for tab in ['hot','like','bin','fav']:
+    # 分类入口现在在侧栏（库段只留收藏/喜欢/回收站）；贯通视图的列数看段内网格
+    for tab in ['like','bin','fav']:
         page.locator(f'#tabs .tab[data-tab="{tab}"]').click()
         state=grid_state(page)
-        check(f'6 columns retained on {tab}', state['columns']==6, state)
+        check(f'6 columns retained on {tab}', state['tracks']==6, state)
+    page.locator('#sidebarCatsInner .cat-nav[data-cat-key="hot"]').click()
+    state=grid_state(page)
+    check('6 columns retained on hot', state['tracks']==6, state)
     page.reload()
     page.wait_for_selector('#grid .card')
     state=grid_state(page)
-    check('6 columns survive reload', state['columns']==6 and state['active']=='6', state)
+    check('6 columns survive reload', state['tracks']==6 and state['active']=='6', state)
     page.click('#setopen')
     page.locator('#colseg button[data-cols=""]').click()
     state=grid_state(page)
-    check('default restores responsive grid', state['columns']==4 and state['selected']=='' and state['stored'] is None, state)
+    check('default restores responsive grid', state['tracks']==4 and state['selected']=='' and state['stored'] is None, state)
     page.click('#setclose')
     page.screenshot(path=str(OUT/'default.png'))
     page.click('#setopen')

@@ -32,6 +32,24 @@ def read_json(path, fallback=None):
             time.sleep(0.02 * (2 ** attempt))
 
 
+def _clear_stale_progress(data):
+    """Remove pre-existing progress markers once global operation lock is held."""
+    data = Path(data)
+    for name in ('progress.png', 'progress.json', 'progress.tmp.png'):
+        try:
+            (data / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        for item in data.glob('.progress-*.tmp'):
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +253,27 @@ class Registry:
             for a in state['accounts']], 'notice': NOTICE}
 
 
+def native_builder():
+    """Select the installed builder. A failed native write must never be replayed."""
+    engine = os.environ.get('LOCALBOX_ENGINE', 'auto')
+    if engine == 'python':
+        return None
+    tool = ROOT / 'rust' / 'bin' / ('lb-build.exe' if os.name == 'nt' else 'lb-build')
+    if tool.is_file():
+        return tool
+    if engine == 'rust':
+        raise FileNotFoundError('缺少 Rust 构建工具，请运行 rust/build.ps1')
+    return None
+
+
+def managed_build_command():
+    # The manager already holds operation_lock, including for a child worker.
+    tool = native_builder()
+    if tool:
+        return [str(tool), '--managed', '--no-covers']
+    return [sys.executable, str(ROOT / 'douyin_lib.py'), '--no-covers']
+
+
 def prepare_page(registry, aid=None):
     """Upgrade existing runtime without re-deriving any library data."""
     with operation_lock(registry.home):
@@ -257,11 +296,12 @@ def _page_inputs(page, registry, aid, account):
                'bridge_frontend.py', 'bridge_private.py', 'bridge_paths.py', 'douyin_lib.py',
                'assets/frontend/accounts.js', 'assets/frontend/bridge.js',
                'assets/frontend/bridge.html', 'assets/frontend/bridge.css']
-    sources += ['assets/frontend/' + name for name in
-                ('library-tools.js', 'library-tools.css', 'playback-tools.js', 'operations-tools.js',
-                 'comments.js', 'comments.css')
-                if (ROOT / 'assets' / 'frontend' / name).is_file()]
-    return {'version': 1, 'home': str(registry.home), 'page': str(page.resolve()),
+    sources += sorted(str(p.relative_to(ROOT).as_posix()) for p in (ROOT / 'assets' / 'frontend').iterdir()
+                      if p.suffix in {'.js', '.css'} and p.relative_to(ROOT).as_posix() not in sources)
+    tool = native_builder()
+    if tool:
+        sources.append(tool.relative_to(ROOT).as_posix())
+    return {'version': 2, 'home': str(registry.home), 'page': str(page.resolve()),
             'account': account or {'id': aid, 'port': 9021},
             'sources': {name: _file_digest(ROOT / name) for name in sources},
             'page_sha256': _file_digest(page)}
@@ -299,6 +339,7 @@ def _prepare_page(registry, aid=None):
     base = registry.base(aid)
     data = base / 'douyin_data'
     data.mkdir(parents=True, exist_ok=True)
+    _clear_stale_progress(data)
     env = registry.env(aid, account['port'] if account else 9021)
     from bridge_private import prepare_local
     token = prepare_local(registry.home)
@@ -306,8 +347,8 @@ def _prepare_page(registry, aid=None):
         prepare_local(base)
     page = data / 'Bridge.html'
     if not page.exists():
-        subprocess.run([sys.executable, str(ROOT / 'douyin_lib.py'), '--no-covers'], env=env,
-                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(managed_build_command(), env=env, cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     _refresh_prepared_page(page, registry, aid, account)
     config = {'id': aid, 'port': account['port'] if account else 9021,
               'managerPort': int(os.environ.get('BRIDGE_MANAGER_PORT', '9022')),
@@ -352,8 +393,13 @@ class Manager:
                 data = self.registry.base(saved['account']) / 'douyin_data'
                 self.task = {k: saved[k] for k in ('id', 'kind', 'account', 'state', 'mode', 'message', 'code', 'existing', 'login_result') if k in saved}
                 if self.task.get('state') in ('running', 'cancelling'):
-                    filename = 'login-error.json' if saved['kind'] == 'login' else 'account-sync.json'
-                    detail = read_json(data / filename, {})
+                    detail = {}
+                    if saved['kind'] == 'login':
+                        detail = read_json(data / 'login-error.json', {})
+                    elif saved['kind'] == 'sync':
+                        detail = read_json(data / 'account-sync.json', {})
+                    if not isinstance(detail, dict):
+                        detail = {}
                     if saved['kind'] == 'sync' and detail.get('state') == 'complete':
                         self.task.update(state='complete', message=detail.get('message') or '喜欢与收藏同步已完成')
                     else:
@@ -388,6 +434,7 @@ class Manager:
     def _run(self, kind, aid, mode='full'):
         try:
             with operation_lock(self.registry.home):
+                _clear_stale_progress(self.registry.base(aid) / 'douyin_data')
                 with self.lock:
                     if self.cancelled:
                         return
@@ -414,9 +461,17 @@ class Manager:
                         self.task['state'] = 'cancelled'
                         return
                     if code != 0:
-                        detail = read_json(self.registry.base(aid) / 'douyin_data' / ('login-error.json' if kind == 'login' else 'account-sync.json'), {})
+                        detail = {}
+                        if kind == 'login':
+                            detail = read_json(self.registry.base(aid) / 'douyin_data' / 'login-error.json', {})
+                        elif kind == 'sync':
+                            detail = read_json(self.registry.base(aid) / 'douyin_data' / 'account-sync.json', {})
+                        if not isinstance(detail, dict):
+                            detail = {}
                         failed_state = 'cancelled' if detail.get('error') == 'cancelled' else 'failed'
-                        self.task.update(state=failed_state, message=detail.get('message', '任务未完成，请重试'), code=detail.get('error', 'failed'))
+                        fallback = ('本地库重建失败，已有库保留，请重试' if kind == 'rebuild' else
+                                    '登录状态检查失败，请重试' if kind == 'check' else '任务未完成，请重试')
+                        self.task.update(state=failed_state, message=detail.get('message', fallback), code=detail.get('error', 'failed'))
                         return
                     if kind == 'login':
                         user = read_json(output, {})

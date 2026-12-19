@@ -99,9 +99,19 @@ def main():
             results.append(bool(ok))
             print(('PASS ' if ok else 'FAIL ')+name+' '+json.dumps(evidence, ensure_ascii=False), flush=True)
 
+        def open_item(aid):
+            page.locator(f'#grid .card[data-id="{aid}"] .desc').click()
+            page.wait_for_function('document.fullscreenElement===playBox')
+            page.keyboard.press('m')
+
+        def close_item():
+            page.click('#plmore')
+            page.click('#plclose')
+            page.wait_for_function('!document.fullscreenElement')
+
         a, b = '300000000', '300000001'
         reset()
-        page.locator('#grid .card[data-id="'+a+'"] .desc').click()
+        open_item(a)
         wait_request(a)
         page.click('#plnext')
         wait_request(b)
@@ -115,9 +125,9 @@ def main():
 
         for outcome in ('success', 'unavailable', 'rejected'):
             reset()
-            page.locator('#grid .card[data-id="'+a+'"] .desc').click()
+            open_item(a)
             wait_request(a)
-            page.click('#plclose')
+            close_item()
             before = snapshot()
             routes.deliver(a, payload={'ok':False, 'err':'cookie'} if outcome=='unavailable' else None, reject=outcome=='rejected')
             settle()
@@ -126,7 +136,7 @@ def main():
 
         for outcome in ('unavailable', 'rejected'):
             reset()
-            page.locator('#grid .card[data-id="'+a+'"] .desc').click()
+            open_item(a)
             wait_request(a)
             page.click('#plnext')
             wait_request(b)
@@ -139,11 +149,11 @@ def main():
             record('late A '+outcome+' cannot replace B', before == after and after['videos'] == [b], dict(before=before, after=after))
 
         reset()
-        page.locator('#grid .card[data-id="'+a+'"] .desc').click()
+        open_item(a)
         wait_request(a)
-        page.click('#plclose')
+        close_item()
         focus_before = page.locator('#grid .card.focus').get_attribute('data-id')
-        page.locator('#grid .card[data-id="'+a+'"] .desc').click()
+        open_item(a)
         # First request remains pending while reopening same id issues a new one.
         for _ in range(100):
             if sum(aid == a for aid, _ in routes.resolves) == 2:
@@ -160,10 +170,10 @@ def main():
         record('current same-id session resolves and retains grid focus', current['videos'] == [a] and current['open'] and page.locator('#grid .card.focus').get_attribute('data-id') == focus_before == a, current)
         # Reopen ABA, but settle the NEW session first, then the oldest success.
         reset()
-        page.locator('#grid .card[data-id="'+a+'"] .desc').click()
+        open_item(a)
         wait_request(a)
-        page.click('#plclose')
-        page.locator('#grid .card[data-id="'+a+'"] .desc').click()
+        close_item()
+        open_item(a)
         for _ in range(100):
             if sum(aid == a for aid, _ in routes.resolves) == 2:
                 break

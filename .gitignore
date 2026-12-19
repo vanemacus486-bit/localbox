@@ -93,3 +93,10 @@ Bridge.*.exe.config
 **/douyin_data/.bridge-ledger.lock
 /.bridge-maintenance.json
 /.bridge-maintenance.json.*.tmp
+
+# scratch / 本机临时物
+/_*.py
+/_*.txt
+/.bridge-run-archive.lock
+/test_report.json
+/archive/

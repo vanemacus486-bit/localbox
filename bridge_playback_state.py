@@ -32,15 +32,18 @@ def resumable(position, duration):
     return duration > 0 and 5 <= position < duration - max(5, duration * .02)
 
 
-def _read(path, now):
+def _read_text(path):
     try:
         with path.open('rb') as stream:
             raw = stream.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            return {}
-        data = json.loads(raw.decode('utf-8'))
-    except FileNotFoundError:
-        return {}
+        return raw.decode('utf-8') if len(raw) <= MAX_BYTES else ''
+    except (FileNotFoundError, UnicodeError):
+        return ''
+
+
+def _read(path, now, raw=None):
+    try:
+        data = json.loads(_read_text(path) if raw is None else raw)
     except (ValueError, UnicodeError, RecursionError):
         return {}
     if not isinstance(data, dict) or data.get('version') != 1:
@@ -112,9 +115,19 @@ def dispatch(manager, method, path, payload=None):
             position, duration = _number(data.get('position')), _number(data.get('duration'))
             if not (0 <= position <= duration <= MAX_DURATION) or duration <= 0:
                 raise ValueError('position or duration')
-        now = time.time()
+        from bridge_paths import local_call
         with _LOCK:
-            entries = _read(ledger, now)
+            now = time.time()
+            raw = _read_text(ledger)
+            request = dict(id=aid, now=now, raw=raw, limit=MAX_ENTRIES)
+            if method == 'POST':
+                request['update'] = dict(position=position, duration=duration)
+            result = local_call('playback', request)
+            if result is not None:
+                if method == 'POST':
+                    _write(ledger, result['entries'])
+                return {'ok': True, 'account': account, 'id': aid, 'state': result['state']}, 200
+            entries = _read(ledger, now, raw)
             if method == 'POST':
                 entries.pop(aid, None)
                 if resumable(position, duration):

@@ -168,6 +168,41 @@ class FeedbackTests(unittest.TestCase):
         manager.status()
         self.assertEqual(Manager(self.registry).status()['task']['message'], '模拟：网络异常，进度保留')
 
+    def test_rebuild_failure_and_recovery_do_not_reuse_stale_sync_message(self):
+        atomic_json(self.data / 'account-sync.json',
+                    {'state': 'failed', 'message': 'OLD SYNC FAILURE', 'error': 'session_expired'})
+        manager = Manager(self.registry)
+        manager.task = {'id': 'r1', 'kind': 'rebuild', 'account': self.aid, 'state': 'running'}
+        with patch('bridge_accounts.subprocess.Popen',
+                   return_value=SimpleNamespace(wait=lambda: 7)):
+            manager._run('rebuild', self.aid)
+        self.assertEqual(manager.task['state'], 'failed')
+        self.assertNotIn('OLD SYNC FAILURE', manager.task['message'])
+        self.assertEqual(manager.task['code'], 'failed')
+        self.assertIn('重建', manager.task['message'])
+
+        manager.task = {'id': 'r2', 'kind': 'rebuild', 'account': self.aid, 'state': 'running'}
+        manager.status()  # persist a running rebuild marker
+        restored = Manager(self.registry).status()['task']
+        self.assertEqual(restored['state'], 'failed')
+        self.assertEqual(restored['code'], 'interrupted')
+        self.assertIn('中断', restored['message'])
+        self.assertNotIn('OLD SYNC FAILURE', restored['message'])
+
+    def test_sync_failure_writes_terminal_progress_channel(self):
+        session = Mock()
+        session.__enter__ = Mock(return_value=session)
+        session.__exit__ = Mock(return_value=False)
+        with patch.object(worker, 'DATA', self.data), patch.object(worker, 'ACCOUNT', self.aid), \
+             patch('bridge_accounts.Registry', return_value=self.registry), \
+             patch('douyin_session.DouyinSession', return_value=session), \
+             patch.object(worker, 'identity', side_effect=OSError('synthetic network')):
+            with self.assertRaises(OSError):
+                worker.sync()
+        progress = read_json(self.data / 'progress.json')
+        self.assertEqual((progress['account'], progress['stage'], progress['state']),
+                         (self.aid, 5, 'failed'))
+
     def test_full_scan_restarts_failed_run_but_resume_keeps_cursor(self):
         for mode, expected in [('full', '0'), ('incremental', '0'), ('resume', '10')]:
             with self.subTest(mode=mode):

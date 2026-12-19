@@ -28,7 +28,9 @@ class IterationAssemblyTests(unittest.TestCase):
         from bridge_frontend import load_assets, load_template
         assets = load_assets()
         self.assertIn('bridgeOperations', assets['JS'])
-        self.assertIn('library-tools', assets['CSS'])
+        self.assertIn('#grid', assets['CSS'])
+        self.assertNotIn('library-tools', assets['CSS'])
+        self.assertNotIn('library-tools', assets['JS'])
         self.assertIn('bridgeOperations', load_template())
         self.assertLess(assets['JS'].index('const DATA ='), assets['JS'].index('bridgeOperations'))
 
@@ -48,11 +50,34 @@ class IterationAssemblyTests(unittest.TestCase):
                 bridge_progress.clear()
                 self.assertEqual(json.loads((data / 'progress.json').read_text('utf-8'))['state'], 'complete')
 
+    def test_progress_restarts_elapsed_after_failed_round_and_is_account_scoped(self):
+        from unittest.mock import patch
+        import time
+        import bridge_progress
+        with tempfile.TemporaryDirectory(dir=OUT if OUT.exists() else ROOT) as temporary:
+            data = Path(temporary)
+            with patch.object(bridge_progress, 'DATA', data), patch.object(bridge_progress, 'PROGRESS', data / 'progress.png'):
+                old = time.time() - 1200
+                (data / 'progress.json').write_text(json.dumps({
+                    'stage': 5, 'state': 'failed', 'started_at': old,
+                    'updated_at': old + 1000}), encoding='utf-8')
+                bridge_progress.set_stage(1, 0, data=data, account='account-a')
+                value = json.loads((data / 'progress.json').read_text('utf-8'))
+                self.assertEqual(value['account'], 'account-a')
+                self.assertEqual(value['state'], 'running')
+                self.assertLess(value['updated_at'] - value['started_at'], 2)
+                bridge_progress.set_stage(5, 0, data=data, account='account-a')
+                before = json.loads((data / 'progress.json').read_text('utf-8'))['started_at']
+                bridge_progress.set_stage(1, 0, data=data, account='account-b')
+                after = json.loads((data / 'progress.json').read_text('utf-8'))
+                self.assertEqual(after['account'], 'account-b')
+                self.assertGreater(after['started_at'], before)
+
     @unittest.skipUnless(os.environ.get('BRIDGE_ITERATION_NATIVE') == '1', 'explicit native tier')
     def test_native_host_extensions_interact_without_production_data(self):
         from playwright.sync_api import sync_playwright, expect
         from test_accounts_ui import stage_host
-        from test_library_tools_ui import fixture_html
+        from test_frontend_optimizations import fixture_html
         OUT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='native-', dir=OUT) as temporary:
             home = Path(temporary)
@@ -112,27 +137,18 @@ class IterationAssemblyTests(unittest.TestCase):
                             request.abort()
                     context.route('**/*', route)
                     page.wait_for_url('**/Bridge.html', timeout=30000)
-                    page.wait_for_selector('#library-tools')
+                    page.wait_for_selector('#grid')
                     page.wait_for_function('window.__bridgeSmokeResult != null', timeout=30000)
                     native_result = page.evaluate('window.__bridgeSmokeResult')
                     record('native startup smoke reports no page errors', not native_result.get('errors'))
-                    page.locator('#library-tools > summary').click()
                     if not page.locator('#search').is_visible():
                         page.locator('#searchBtn').click()
-                    page.locator('#search').fill('blue red')
-                    expect(page.locator('#grid .card')).to_have_count(2)
-                    record('native AND search', page.locator('#grid .card').count() == 2)
-                    page.locator('#lt-author').fill('alice')
-                    expect(page.locator('#grid .card')).to_have_count(1)
-                    record('native author filter', page.locator('#grid .card').count() == 1)
-                    page.locator('#lt-select').click()
-                    page.locator('#grid .card').first.click()
-                    expect(page.locator('#lt-count')).to_have_text('已选 1 项')
-                    record('native card selection', page.locator('#lt-count').inner_text() == '已选 1 项')
-                    record('selection leaves playback closed', not page.locator('#play').evaluate("e => e.classList.contains('on')"))
-                    page.locator('#lt-clear').click()
-                    page.locator('#lt-reset').click()
-                    page.screenshot(path=str(OUT / 'native-library-tools.png'), full_page=False)
+                    page.locator('#search').fill('中文')
+                    expect(page.locator('#grid .card').first).to_be_visible()
+                    record('native search renders cards', page.locator('#grid .card').count() > 0)
+                    record('search leaves playback closed', not page.locator('#play').evaluate("e => e.classList.contains('on')"))
+                    page.locator('#search').fill('')
+                    page.screenshot(path=str(OUT / 'native-frontend.png'), full_page=False)
                     for width, height in [(1000, 760), (1280, 900)]:
                         page.set_viewport_size({'width': width, 'height': height})
                         record('no horizontal overflow %d' % width, page.evaluate('document.documentElement.scrollWidth <= innerWidth + 2'))

@@ -4,6 +4,7 @@
   const config = window.BRIDGE_ACCOUNT;
   if (!config || !config.managed || window.__bridgeReadOnlySmoke) return;
   let timer = null, stopped = false, busy = false, failures = 0, structuredAt = 0;
+  let watched = false, lastTerminal = '';
   const noticeKey = 'bridge.notifications.' + String(config.id || 'legacy');
   let savedNotices = [];
   try { savedNotices = JSON.parse(localStorage.getItem(noticeKey) || '[]'); } catch (_) {}
@@ -23,30 +24,86 @@
       return await response.json();
     } finally { clearTimeout(timeout); }
   }
+  function resetUpdateUi(){
+    if (typeof updRunning !== 'undefined') updRunning = false;
+    if (typeof updStage !== 'undefined') updStage = 0;
+    if (typeof setBusy === 'function') setBusy(false);
+    if (typeof hideUpd === 'function') hideUpd(0);
+  }
   function paint(result){
-    if (!result || result.ok === false || !result.progress || !Object.keys(result.progress).length) return;
-    const state = Object.assign({}, result.task || {}, result.progress || result);
-    state.account = state.account || result.account;
-    if (state.account && state.account !== config.id) return;
+    if (!result || result.ok === false) return;
+    const task = result.task || {}, progress = result.progress || {};
+    if ([result.account, task.account, progress.account].some(id => id && id !== config.id)) return;
+    if (!task.kind){
+      // 服务重启后可能只返回 idle。仅收掉由本轮账号任务开启的进度，保留独立构建的 PNG 通道。
+      if (watched && task.state === 'idle'){
+        watched = false;
+        resetUpdateUi();
+        checkFresh();
+      }
+      return;
+    }
+    // 文件中的阶段可晚于任务状态到达，任务管理器才知道进程是否已经退出。
+    const state = Object.assign({}, task, progress, {state:task.state || progress.state});
     if (!state.state && !state.stage && !state.message) return;
-    const active = ['running','pending','starting','cancelling'].includes(state.state);
-    const label = document.querySelector('#updbar .lbl') ||
-      (typeof updLbl !== 'undefined' ? updLbl : null);
-    const elapsed = typeof updT !== 'undefined' ? updT : null;
     structuredAt = Date.now();
-    if (!active && !['failed','error'].includes(state.state)) return;
-    if (active && typeof showUpd === 'function') showUpd();
-    if (label) {
-      label.classList.toggle('bad', ['failed','error'].includes(state.state));
-      const count = Number(state.count == null ? state.processed : state.count);
-      label.textContent = String(state.message || state.stage_label || state.error || '正在同步').slice(0, 240)
-        + (Number.isFinite(count) && count > 0 ? ' · 已处理 ' + count : '');
-      label.title = String(state.error || state.message || '').slice(0, 480);
+    // 忽略账号服务响应之前发起、之后才返回的旧 PNG 读取。
+    if (typeof progressProbe !== 'undefined') progressProbe++;
+    const active = ['running','pending','starting','cancelling'].includes(state.state);
+    const failed = ['failed','error'].includes(state.state);
+    const complete = state.state === 'complete';
+    const syncLike = task.kind === 'sync' || task.kind === 'rebuild';
+    const idKey = String(task.id || '') + '|' + task.kind;
+    if (active) {
+      lastTerminal = '';
+      if (!syncLike) {
+        const visible = typeof updBox !== 'undefined' && updBox.classList.contains('on');
+        if (watched || visible || (typeof updRunning !== 'undefined' && updRunning)) resetUpdateUi();
+        watched = false;
+        return;
+      }
+      watched = true;
+      if (typeof updRunning !== 'undefined' && !updRunning) {
+        if (typeof started !== 'undefined') started = Date.now() - Math.max(0, Number(state.elapsed_seconds) || 0) * 1000;
+        updRunning = true;
+      }
+      if (typeof updStage !== 'undefined') updStage = 0;
+      if (typeof setBusy === 'function') setBusy(true);
+      if (typeof showUpd === 'function') showUpd();
+      const label = document.querySelector('#updbar .lbl') ||
+        (typeof updLbl !== 'undefined' ? updLbl : null);
+      const elapsed = typeof updT !== 'undefined' ? updT : null;
+      if (label) {
+        label.classList.toggle('bad', failed);
+        const count = Number(state.count == null ? state.processed : state.count);
+        const fallback = task.kind === 'rebuild' ? '正在生成本地库…' : '正在同步';
+        label.textContent = String(state.message || state.stage_label || state.error || fallback).slice(0, 240)
+          + (Number.isFinite(count) && count > 0 ? ' · 已处理 ' + count : '');
+        label.title = String(state.error || state.message || '').slice(0, 480);
+      }
+      const seconds = Number(state.elapsed_seconds == null ? state.elapsed : state.elapsed_seconds);
+      if (elapsed && Number.isFinite(seconds) && seconds >= 0) {
+        elapsed.textContent = Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2,'0');
+      }
+      return;
     }
-    const seconds = Number(state.elapsed_seconds == null ? state.elapsed : state.elapsed_seconds);
-    if (elapsed && Number.isFinite(seconds) && seconds >= 0) {
-      elapsed.textContent = Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2,'0');
+    const terminalKey = idKey + '|' + String(state.state || 'idle');
+    if (terminalKey === lastTerminal && !watched && !updRunning) return;
+    lastTerminal = terminalKey;
+    const shouldFinish = watched || (typeof updRunning !== 'undefined' && updRunning);
+    watched = false;
+    if (syncLike && shouldFinish && (complete || failed)) {
+      if (typeof updStage !== 'undefined') updStage = failed ? 5 : 0;
+      if (failed && typeof updRunning !== 'undefined' && !updRunning) {
+        if (typeof started !== 'undefined') started = Date.now();
+        updRunning = true;
+      }
+      if (failed && typeof showUpd === 'function') showUpd();
+      if (typeof finishUpdate === 'function') finishUpdate();
+      else resetUpdateUi();
+      return;
     }
+    resetUpdateUi();
   }
   function notify(value){
     const items = Array.isArray(value) ? value : (value && (value.notifications || value.items)) || [];
@@ -77,7 +134,8 @@
     } catch (_) { failures = Math.min(4, failures + 1); }
     finally {
       busy = false;
-      if (!stopped) timer = setTimeout(poll, document.hidden ? 30000 : Math.min(60000, 6000 * Math.pow(2,failures)));
+      const interval = watched && !failures ? 1200 : Math.min(60000, 6000 * Math.pow(2, failures));
+      if (!stopped) timer = setTimeout(poll, document.hidden ? 30000 : interval);
     }
   }
   document.addEventListener('visibilitychange', () => {

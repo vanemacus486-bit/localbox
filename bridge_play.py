@@ -219,7 +219,7 @@ def pick_playable(urls, timeout=8, kinds=("video", "octet-stream")):
 
 
 class ResolveError(RuntimeError):
-    """kind: cookie（登录态挂了）| net（限流/网络）| gone（已删/私密/无地址）
+    """kind: cookie（登录态挂了）| net（限流/网络）| gone（已删/私密）| unavailable（暂不可用）
 
     `reason` 是抖音自己的 filter_reason（实测见过 `status_self_see` = 仅自己可见/已删），
     回收站靠它区分「作者删了」还是「设成私密了」。
@@ -227,8 +227,13 @@ class ResolveError(RuntimeError):
 
     def __init__(self, kind, msg, reason=""):
         super().__init__(msg)
+        self.reason = reason if isinstance(reason, str) else ""
+        # 空详情、缺地址和审核中均可能恢复，不能据此写入回收站。
+        if kind == "gone" and self.reason not in (
+                "status_self_see", "private", "aweme_private",
+                "status_delete", "aweme_deleted", "deleted"):
+            kind = "unavailable"
         self.kind = kind
-        self.reason = reason or ""
 
 
 def _auth():

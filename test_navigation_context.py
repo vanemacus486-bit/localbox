@@ -49,7 +49,7 @@ def main():
             results.append(bool(ok))
             print(('PASS ' if ok else 'FAIL ')+name+' '+json.dumps(evidence,ensure_ascii=False),flush=True)
         reset()
-        page.click('.tab[data-tab=hot]')
+        page.click('.cat-nav[data-cat-key=hot]')
         page.keyboard.press('j')
         page.keyboard.press('j')
         wanted=focused()

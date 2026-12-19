@@ -11,10 +11,17 @@
 <script>/* 首屏贴主题，避免浅色主题先闪一帧深色；真正的选择逻辑在 bridge.js 里。
    没存过就默认深色（保持原来 Bridge 的观感），存过 light / dark / auto 才按存的来。 */
 (function(){try{
-  var v=localStorage.getItem('bridge.theme');
+  var v=window.BRIDGE_ACCOUNT?.managed ? null : localStorage.getItem('bridge.theme');
   var mode = (v==='light'||v==='dark'||v==='auto') ? v : 'dark';
   var dark = mode==='dark' || (mode==='auto' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.setAttribute('data-theme', dark?'dark':'light');
+}catch(e){}})();
+/* 整页重载（只有页面代码变了才会走）时先藏住首帧：等 bridge.js 把批次和滚动位置
+   还原完直接显示（不淡入、不额外等待），不然会先闪一下顶部。2.5 秒的兜底计时器负责在脚本出错时把页面放出来。 */
+(function(){try{
+  if (!sessionStorage.getItem('bridge.spot')) return;
+  document.documentElement.classList.add('booting');
+  setTimeout(function(){ document.documentElement.classList.remove('booting'); }, 2500);
 }catch(e){}})();</script>
 </head>
 <body data-tab="fav">
@@ -25,6 +32,7 @@
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.4" stroke="currentColor" stroke-width="1.3"/><path d="M10.4 10.4 14 14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
     <input id="search" type="search" aria-label="搜索当前标签中的标题或作者" aria-controls="grid" placeholder="搜索标题 / 作者" autocomplete="off" spellcheck="false">
     <button id="sclr" hidden title="清空搜索（Esc）">✕</button>
+    <kbd class="kbd" title="按 / 聚焦搜索">/</kbd>
     <span class="esc">Esc 关闭</span>
   </div>
   <details class="duration-menu" id="durationMenu">
@@ -40,6 +48,10 @@
   </details>
   <button id="durationClear" class="icon" type="button" title="清除时长筛选" aria-label="清除时长筛选" hidden>×</button>
   <div class="bar-r" id="barR">
+    <button class="icon" id="themeToggle" title="切换日 / 夜模式" aria-label="切换日 / 夜模式">
+      <svg class="ic-moon" width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M13.2 9.6A5.6 5.6 0 1 1 6.4 2.8a4.6 4.6 0 0 0 6.8 6.8z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+      <svg class="ic-sun" width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4 11.5 4.5M4.5 11.5 3.4 12.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+    </button>
     <button class="icon" id="searchBtn" title="搜索（/）" aria-label="搜索">
       <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.4" stroke="currentColor" stroke-width="1.3"/><path d="M10.4 10.4 14 14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
     </button>
@@ -61,12 +73,14 @@
   </div>
 </header>
 <nav class="sub">
+  <!-- 「筛选」不再作为库段标签：它本质是分类的载体（viewKey 在 hot 时走 catKey），
+       现在挪到侧栏下半的「分类」区独立展开。库段只保留收藏 / 喜欢 / 回收站（关注由 JS 追加）。 -->
   <div class="tabs" id="tabs">
     <button class="tab on" data-tab="fav">收藏<span id="n-fav">0</span></button>
-    <button class="tab" data-tab="hot" title="自动分类（规则在 categories.json）">筛选<span id="n-hot">0</span></button>
     <button class="tab" data-tab="like">喜欢<span id="n-like">0</span></button>
     <button class="tab" data-tab="bin">回收站<span id="n-bin">0</span></button>
   </div>
+  <!-- 位置胶囊（第 N 批 · 季度 · 条数）由 JS 挪进排序行右侧；壳里保留原节点，旧页升级时可直接复用。 -->
   <div class="where">
     <button class="pos" id="posBtn" aria-haspopup="true" aria-expanded="false" title="跳到年 / 季 / 批">
       <span id="where">—</span><span class="caret">▾</span>
@@ -81,6 +95,18 @@
     <button class="ctool" id="catAdd" title="新建一个分类标签（写入 categories.json，保存后按规则重建）">＋ 标签</button>
     <button class="ctool" id="catRule" title="查看 / 修改当前分类的规则">规则</button>
   </div>
+</div>
+<!-- 四档快排 + 位置胶囊同一排：排序在左，「第 N 批 · 季度 · 条数」靠右。
+     默认（未点档）= 按批次贯通下滑，批与批之间一条下划线，往下翻自然进下一批、下一季。
+     点"最新/最早"= 全部季度按新季/老季在上堆叠；点"最热/最长"= 跨全部季度全局平铺排序。
+     搜索态下整组禁用（命中结果跨批，排序无意义，和换批同一逻辑）。 -->
+<div class="sortbar" id="sortBar" role="group" aria-label="快速排序">
+  <span class="sortbar-lbl">排序</span>
+  <button class="sortbtn" type="button" data-sort="new" title="全部季度，新季在上，下滑进老季">最新</button>
+  <button class="sortbtn" type="button" data-sort="old" title="全部季度，老季在上，下滑进新季">最早</button>
+  <button class="sortbtn" type="button" data-sort="hot" title="跨全部季度按点赞热度从高到低">最热</button>
+  <button class="sortbtn" type="button" data-sort="long" title="跨全部季度按时长从长到短">最长</button>
+  <button class="sortbtn" type="button" data-sort="__reset" id="sortReset" title="回到默认（只看当前这批的原分类浏览）" hidden>还原</button>
 </div>
 <div class="duration-bar">
   <span id="spager" style="display:none">
@@ -101,7 +127,7 @@
   <span id="tmsg"></span>
   <button class="ghost" id="tundo" title="把这张放回分类（重新载入页面）">撤销</button>
   <button class="ghost" id="trebuild" title="按 exclude.json 重建库页面（约 20 秒，完成后本页自动刷新）">重建</button>
-  <button class="ghost sq" id="tclose" title="关掉提示">✕</button>
+  <button class="ghost sq" id="tclose" tabindex="-1" title="关掉提示">✕</button>
 </div>
 <div class="hint">
   <kbd>K</kbd><kbd>J</kbd> 移动 · <kbd>O</kbd> 播放 · <kbd>X</kbd> 移出分类 · <kbd>/</kbd> 搜索 · <kbd>[</kbd><kbd>]</kbd> 换批 ·
@@ -157,6 +183,10 @@
     <div class="sec">
       <h3>这一页</h3>
       <p>切换标签会保留各自的浏览位置和筛选，手动刷新会重置。<b>主题、列数和旋转记忆会保留。</b></p>
+    </div>
+    <div class="sec">
+      <h3>播放快捷键</h3>
+      <p><kbd>Ctrl</kbd>（左/右均可）单击显示或隐藏控件，兼容 <kbd>M</kbd>；<kbd>Shift</kbd> + <kbd>M</kbd> 切换静音；<kbd>F</kbd> 切换全屏。视频按 <kbd>A</kbd> 前进 5 秒、<kbd>D</kbd> 后退 5 秒、<kbd>S</kbd> 截图；图集按 <kbd>A</kbd>/<kbd>D</kbd> 翻页、<kbd>S</kbd> 拼合。全屏时按 <kbd>Esc</kbd> 返回列表。</p>
     </div>
     </div>
 
@@ -242,7 +272,7 @@
     </div>
   </div>
 </div>
-<div id="play" role="dialog" aria-modal="true" aria-labelledby="ptext">
+<div id="play" role="dialog" aria-modal="true" aria-label="作品播放器，按 Ctrl 显示或隐藏操作" aria-keyshortcuts="Control M Shift+M F Escape">
   <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
     <symbol id="i-play" viewBox="0 0 16 16"><path d="M5.1 3.1a.62.62 0 0 1 .95-.52l7.3 4.9a.62.62 0 0 1 0 1.04l-7.3 4.9a.62.62 0 0 1-.95-.52z"/></symbol>
     <symbol id="i-pause" viewBox="0 0 16 16"><rect x="4.4" y="3.1" width="2.5" height="9.8" rx=".7"/><rect x="9.1" y="3.1" width="2.5" height="9.8" rx=".7"/></symbol>
@@ -256,99 +286,104 @@
     <symbol id="i-rot" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.46-3.54" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M13.3 2.4v3.5H9.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-keep" viewBox="0 0 16 16"><path d="M9.7 2.6l3.7 3.7-2.05.5-2.32 2.32.5 2.05-1.3 1.3-4.9-4.9 1.3-1.3 2.05.5L8.7 4.65z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M5.5 10.5L3.2 12.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></symbol>
   </defs></svg>
-  <div class="screen">
-    <div class="ph" id="ph" style="display:none">正在载入抖音播放器…<br><span>需要联网。视频被删或转私密时，
-      用右侧「在抖音打开 ↗」。</span></div>
-  </div>
-  <aside class="side">
-    <div class="phead">
-      <span class="k" id="pltag">收藏</span>
-      <span class="grow"></span>
-      <button class="pico" id="plrotkeep" title="记住旋转角度" aria-label="记住旋转角度" aria-pressed="false"><svg class="ic"><use href="#i-keep"/></svg></button>
-      <button class="pico" id="plrot" title="旋转画面（R）" aria-label="旋转画面"><svg class="ic"><use href="#i-rot"/></svg></button>
-      <button class="pico" id="plbig" title="全屏（F）" aria-label="全屏"><svg class="ic i-full"><use href="#i-full"/></svg><svg class="ic i-exit"><use href="#i-exit"/></svg></button>
-      <button class="pico" id="plclose" title="关闭（Esc）" aria-label="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+  <div class="screen" tabindex="-1" aria-label="播放器，按 Ctrl 显示或隐藏操作">
+    <div class="player-media">
+      <div class="ph" id="ph" style="display:none">正在载入抖音播放器…<br><span>可按 Ctrl 显示操作，在更多中打开抖音原页。</span></div>
     </div>
-
-    <div class="pbody">
-      <div class="psec">
-        <div class="plab">正在播放</div>
-        <div class="ptext" id="ptext" title="点一下复制整段文案">—</div>
-        <div class="ptags" id="ptags" style="display:none"></div>
-        <button type="button" id="plmeta" aria-expanded="false" aria-controls="pauth">—</button>
-        <div class="pauth" id="pauth" hidden></div>
+    <div class="player-hud" id="playerHud" hidden>
+      <div class="player-caption"><span id="playerTitle"></span><span id="playerAuthor"></span></div>
+      <div class="player-dock">
+      <div class="player-modes" role="group" aria-label="播完怎么办">
+        <div class="seg" id="iMode">
+          <button data-mode="seq" aria-pressed="true" title="顺序：一条接一条往下播">顺序</button>
+          <button data-mode="loop" aria-pressed="false" title="循环：这一条播完重播">循环</button>
+          <button data-mode="roam" aria-pressed="false" title="漫游：随机跳着看">漫游</button>
+        </div>
       </div>
-
-      <div class="psec" id="plctl">
-        <div class="plab">传输</div>
-        <div class="itime" id="ctt"><b>0:00</b><span>/ 0:00</span></div>
-        <div class="iseek" id="ctrack" title="拖动换进度"><i></i></div>
+      <div id="plctl" class="player-capsule" role="group" aria-label="播放控制">
+        <div class="player-transport">
+          <button class="pico" id="plprev" title="上一条（←）" aria-label="上一条"><svg class="ic"><use href="#i-prev"/></svg></button>
+          <button class="pico" id="cplay" title="暂停或继续（空格）" aria-label="暂停或继续">
+            <svg class="ic i-play"><use href="#i-play"/></svg>
+            <svg class="ic i-pause"><use href="#i-pause"/></svg>
+          </button>
+          <button class="pico" id="plnext" title="下一条（→）" aria-label="下一条"><svg class="ic"><use href="#i-next"/></svg></button>
+        </div>
+        <div class="player-timeline" id="ctt">
+          <b>0:00</b><input type="range" id="ctrack" min="0" max="1000" value="0" aria-label="播放进度"><span>0:00</span>
+        </div>
         <div class="imgbar" id="imgbar" style="display:none">
           <button id="imgprev" title="上一张" aria-label="上一张">‹</button>
           <span class="n">1 / 1</span>
           <button id="imgnext" title="下一张" aria-label="下一张">›</button>
         </div>
-        <div class="pgrid">
-          <button class="wide" id="cplay" title="暂停/继续（空格 / 点画面）" aria-label="暂停或继续">
-            <svg class="ic i-play"><use href="#i-play"/></svg>
-            <svg class="ic i-pause"><use href="#i-pause"/></svg>
-            <span>播放 / 暂停</span>
-          </button>
-          <button id="plprev" title="上一条（←）"><svg class="ic"><use href="#i-prev"/></svg>上一条</button>
-          <button id="plnext" title="下一条（→）">下一条<svg class="ic"><use href="#i-next"/></svg></button>
-        </div>
-        <div class="vol" id="plvol" title="音量（↑ / ↓，也可以拖）">
-          <button id="plmute" title="静音（M）" aria-label="静音" aria-pressed="false">
-            <svg class="ic i-vol"><use href="#i-vol"/></svg>
-            <svg class="ic i-mute"><use href="#i-mute"/></svg>
-          </button>
-          <div class="vseek" id="vtrack"><i></i></div>
-          <span class="vval" id="vval">100%</span>
-        </div>
-        <div class="speed">
-          <label for="plspeed">播放倍速</label>
-          <select id="plspeed" title="播放倍速（换条沿用）">
+        <div class="player-options">
+          <div class="vol" id="plvol">
+            <button class="pico" id="plmute" title="静音" aria-label="静音" aria-pressed="false">
+              <svg class="ic i-vol"><use href="#i-vol"/></svg>
+              <svg class="ic i-mute"><use href="#i-mute"/></svg>
+            </button>
+            <input type="range" id="vtrack" min="0" max="100" value="100" title="音量" aria-label="音量">
+            <span class="vval" id="vval" hidden>100%</span>
+          </div>
+          <select id="plspeed" title="播放倍速（换条沿用）" aria-label="播放倍速">
             <option value="0.5">0.5×</option>
             <option value="0.75">0.75×</option>
-            <option value="1" selected>1× 正常</option>
+            <option value="1" selected>1×</option>
             <option value="1.25">1.25×</option>
             <option value="1.5">1.5×</option>
             <option value="1.75">1.75×</option>
             <option value="2">2×</option>
           </select>
+          <button class="pico" id="plbig" title="全屏（F）" aria-label="全屏"><svg class="ic i-full"><use href="#i-full"/></svg><svg class="ic i-exit"><use href="#i-exit"/></svg></button>
+          <button class="pico" id="plhide" title="收起控件（Ctrl / M）" aria-label="收起控件"><svg class="ic player-line" viewBox="0 0 16 16"><path d="m3 6 5 5 5-5"/></svg></button>
         </div>
       </div>
-
-      <div class="psec">
-        <div class="plab">这条是什么</div>
-        <dl class="imeta">
-          <dt>时间窗</dt><dd id="plwin">—</dd>
-          <dt>发布</dt><dd id="plpub">—</dd>
-        </dl>
-        <div class="stat" id="plstat">—</div>
       </div>
-
-      <div class="psec">
-        <div class="plab">播完怎么办</div>
-        <div class="imode">
-          <div class="seg" id="iMode">
-            <button data-mode="seq" aria-pressed="true">顺序</button>
-            <button data-mode="loop" aria-pressed="false">循环</button>
-            <button data-mode="roam" aria-pressed="false">漫游</button>
+      <div class="player-rail" role="group" aria-label="作品快捷操作">
+        <button class="pico" id="plfavorite" title="加入收藏夹" aria-label="加入收藏夹" aria-pressed="false"><svg class="ic player-line fav-off" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8v11l-4-3-4 3z"/></svg><svg class="ic fav-on" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8v11l-4-3-4 3z"/></svg></button>
+        <button class="pico" id="commentsToggle" title="评论" aria-label="评论" aria-expanded="false" aria-controls="commentsPanel"><svg class="ic player-line" viewBox="0 0 16 16"><path d="M14 7.5a6 6 0 0 1-6 5.5 6.6 6.6 0 0 1-2.3-.4L2 14l1.2-3A5.1 5.1 0 0 1 2 7.5 5.8 5.8 0 0 1 8 2a5.8 5.8 0 0 1 6 5.5Z"/></svg></button>
+        <button class="pico" id="plmore" title="更多" aria-label="更多" aria-expanded="false" aria-controls="playerMore"><svg class="ic" viewBox="0 0 16 16"><circle cx="3" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="13" cy="8" r="1.25"/></svg></button>
+      </div>
+      <div class="player-panel" id="playerMore" role="region" aria-label="更多播放操作" hidden>
+        <div class="phead">
+          <span class="k" id="pltag">收藏</span>
+          <span class="grow"></span>
+          <button class="pico" id="plrotkeep" title="记住旋转角度" aria-label="记住旋转角度" aria-pressed="false"><svg class="ic"><use href="#i-keep"/></svg></button>
+          <button class="pico" id="plrot" title="旋转画面（R）" aria-label="旋转画面"><svg class="ic"><use href="#i-rot"/></svg></button>
+          <button class="pico" id="plclose" title="关闭（Esc）" aria-label="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="pbody">
+          <div class="psec">
+            <div class="plab">正在播放</div>
+            <div class="ptext" id="ptext" title="点一下复制整段文案">—</div>
+            <div class="ptags" id="ptags" style="display:none"></div>
+            <button type="button" id="plmeta" aria-expanded="false" aria-controls="pauth">—</button>
+            <div class="pauth" id="pauth" hidden></div>
           </div>
-        </div>
-        <button id="plexc" hidden title="把这条从分类里移出（收藏 / 喜欢不受影响，可在设置里放回）">移出分类 ✕</button>
-      </div>
 
-      <div class="psec">
-        <div class="plab">动作</div>
-        <div class="two">
-          <button id="plopen" title="去抖音原页看评论 / 取消收藏（Shift+O）">在抖音打开 ↗</button>
-          <button id="pllink" title="复制这条的抖音链接">复制链接</button>
+          <div class="psec">
+            <div class="plab">这条是什么</div>
+            <dl class="imeta">
+              <dt>时间窗</dt><dd id="plwin">—</dd>
+              <dt>发布</dt><dd id="plpub">—</dd>
+            </dl>
+            <div class="stat" id="plstat">—</div>
+          </div>
+
+          <div class="psec">
+            <div class="plab">动作</div>
+            <div class="two">
+              <button id="plopen" title="去抖音原页看评论 / 取消收藏（Shift+O）">在抖音打开 ↗</button>
+              <button id="pllink" title="复制这条的抖音链接">复制链接</button>
+            </div>
+            <button type="button" class="wide" id="plclips" title="把这条加入收藏夹（可多选夹子，也可现场新建）">加入收藏夹…</button>
+            <button id="plexc" hidden title="把这条从分类里移出（收藏 / 喜欢不受影响，可在设置里放回）">移出分类 ✕</button>
+          </div>
         </div>
       </div>
     </div>
-  </aside>
+  </div>
 </div>
 
 <script>__BRIDGE_JS__</script>

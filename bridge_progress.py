@@ -55,17 +55,20 @@ def _png(w, h):
             + chunk(b"IEND", b""))
 
 
-def set_stage(stage, value=0, message=None):
+def set_stage(stage, value=0, message=None, *, data=None, account=None):
     """写进度图。**永不抛异常** —— 进度是锦上添花，绝不能因为它弄挂一次抓取。"""
+    data_dir = DATA if data is None else Path(data)
+    progress_path = PROGRESS if data is None else data_dir / "progress.png"
+    owner = ACCOUNT if account is None else account
     try:
         n = (max(0, min(7, int(stage))) * 20000
              + max(0, min(VALUE_MAX, int(value))))
         w, h = 100 + n % 400, 100 + (n // 400) % 400
-        DATA.mkdir(exist_ok=True)
-        tmp = DATA / "progress.tmp.png"
+        data_dir.mkdir(exist_ok=True)
+        tmp = data_dir / "progress.tmp.png"
         tmp.write_bytes(_png(w, h))
         # 原子替换：页面每 2 秒来读一次，绝不能读到一张写了一半的图
-        os.replace(tmp, PROGRESS)
+        os.replace(tmp, progress_path)
     except Exception:
         pass
     # Parallel structured channel; failure must never interrupt collection/PNG.
@@ -73,7 +76,7 @@ def set_stage(stage, value=0, message=None):
     try:
         stage = max(0, min(7, int(stage)))
         now = time.time()
-        path = DATA / 'progress.json'
+        path = data_dir / 'progress.json'
         previous = {}
         try:
             previous = json.loads(path.read_text('utf-8'))
@@ -82,16 +85,19 @@ def set_stage(stage, value=0, message=None):
         started = previous.get('started_at', now) if isinstance(previous, dict) else now
         if not isinstance(started, (int, float)) or started > now or now - started > 86400:
             started = now
-        if isinstance(previous, dict) and previous.get('stage') == 0:
+        previous_stage = previous.get('stage') if isinstance(previous, dict) else None
+        previous_state = previous.get('state') if isinstance(previous, dict) else None
+        # A finished/failed previous round is terminal; the next round starts fresh.
+        if previous_stage in (0, 5) or previous_state in ('complete', 'failed'):
             started = now
         labels = {0: '同步完成', 1: '验证登录状态', 2: '同步收藏', 3: '同步喜欢',
                   4: '补封面与生成页面', 5: '同步出错，请查看更新日志', 6: '限流等待恢复'}
-        state = {'version': 1, 'account': ACCOUNT, 'stage': stage,
+        state = {'version': 1, 'account': owner, 'stage': stage,
                  'state': 'complete' if stage == 0 else 'failed' if stage == 5 else 'running',
                  'count': max(0, int(value)), 'started_at': started, 'updated_at': now,
                  'elapsed_seconds': round(now - started, 2),
                  'message': str(message or labels.get(stage, '正在更新'))[:240]}
-        DATA.mkdir(exist_ok=True, parents=True)
+        data_dir.mkdir(exist_ok=True, parents=True)
         temporary = path.with_name('.progress-' + uuid.uuid4().hex + '.tmp')
         with temporary.open('w', encoding='utf-8') as stream:
             json.dump(state, stream, ensure_ascii=False, allow_nan=False)
@@ -108,9 +114,9 @@ def set_stage(stage, value=0, message=None):
                 pass
 
 
-def clear():
+def clear(*, data=None, account=None):
     """跑完（含出错后收工）→ 页面看到 stage 0 就知道这轮结束了。"""
-    set_stage(STAGE_IDLE, 0)
+    set_stage(STAGE_IDLE, 0, data=data, account=account)
 
 
 if __name__ == "__main__":

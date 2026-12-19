@@ -18,7 +18,7 @@ from bridge_security import html_json
 ROOT = Path(__file__).resolve().parent
 CONSTANTS = {"DATA": "DATA", "BATCHES": "BATCH_META", "CATS": "CAT_META",
              "PROTOCOL": "PROTOCOL", "BUILD": "BUILD"}
-TOKENS = re.compile(r"__(DATA|BATCHES|CATS|PROTOCOL|BUILD|SNAPSHOT)__")
+TOKENS = re.compile(r"__(DATA|BATCHES|CATS|PROTOCOL|BUILD|SHELL|SNAPSHOT)__")
 SCRIPTS = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.I | re.S)
 
 
@@ -42,6 +42,26 @@ def digest(values):
 
 
 def refresh(path, write=False):
+    # Account preparation owns the operation lock. Keep arbitrary files and
+    # read-only diagnostics on the independent reference implementation.
+    if write and path.name == 'Bridge.html' and path.parent.name == 'douyin_data':
+        from bridge_accounts import native_builder
+        tool = native_builder()
+        if tool:
+            import subprocess
+            base = path.resolve().parent.parent
+            scoped = base.parent.name == 'accounts' and re.fullmatch('[a-f0-9]{32}', base.name)
+            env = dict(os.environ, LOCALBOX_ROOT=str(ROOT),
+                       BRIDGE_HOME=str(base.parent.parent if scoped else base),
+                       BRIDGE_ACCOUNT_ID=base.name if scoped else 'legacy')
+            flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            with subprocess.Popen([str(tool), '--managed', '--refresh', '--write'],
+                                  cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, creationflags=flags) as process:
+                output, _ = process.communicate()
+                if process.returncode:
+                    raise ValueError('本地页面升级未完成，请检查页面格式和写入权限')
+                return json.loads(output)
     original = path.read_bytes()
     html = original.decode("utf-8")
     matches = [m for m in SCRIPTS.finditer(html) if re.search(r"^const DATA\s*=", m[1], re.M)]
@@ -57,6 +77,9 @@ def refresh(path, write=False):
     source = assets["JS"]
     replacements = {key: html_json(value) for key, value in values.items()}
     replacements["SNAPSHOT"] = snapshots[0]
+    if "__SHELL__" in source:
+        from bridge_frontend import load_template
+        replacements["SHELL"] = html_json(hashlib.sha1(load_template().encode("utf-8")).hexdigest()[:12])
     script = TOKENS.sub(lambda m: replacements[m[1]], source)
     if re.search(r"</script\b", script, re.I):
         raise ValueError("unsafe inline script terminator")

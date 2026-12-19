@@ -17,11 +17,17 @@ def load_assets():
     css = (_FRONTEND / "bridge.css").read_text(encoding="utf-8")
     js = [(_FRONTEND / name).read_text(encoding="utf-8")
           for name in ("accounts.js", "bridge.js")]
-    for name in ("library-tools.css", "comments.css"):
+    # Search helpers are needed by the first render in bridge.js.
+    search = _FRONTEND / "library-search.js"
+    if search.is_file():
+        js.insert(1, search.read_text(encoding="utf-8"))
+    for name in ("comments.css",):
         path = _FRONTEND / name
         if path.is_file():
             css += "\n" + path.read_text(encoding="utf-8")
-    for name in ("library-tools.js", "playback-tools.js", "operations-tools.js", "comments.js"):
+    for name in ("playback-tools.js", "operations-tools.js", "comments.js", "player-marks.js", "player-frame.js",
+                 "player-seek.js", "player-keys.js", "library-author.js",
+                 "library-classify.js", "library-organize.js"):
         path = _FRONTEND / name
         if path.is_file():
             js.append(path.read_text(encoding="utf-8"))

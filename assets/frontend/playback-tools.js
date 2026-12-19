@@ -190,7 +190,7 @@
     }};
     const list = playList(), index = list.findIndex(row => row.aweme_id === id);
     add(list.slice(index + 1));
-    if (targets.length < 3 && !authorMode && !searching()) {
+    if (targets.length < 3 && !authorMode && !organizeQueue && !searching()) {
       for (let b = ST[tab].batch + 1; b < BATCHES[viewKey()].length && targets.length < 3; b++) add(batchItems(b));
     }
     // First target already has a native media slot. Resolve only the next two;

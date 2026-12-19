@@ -50,6 +50,7 @@ def exercise(page):
       openPlay('100000000');
     }""")
     check('opening_player_does_not_fetch_comments', page.evaluate('commentRequests.length===0'))
+    page.keyboard.press('m')
     page.locator('#commentsToggle').click()
     check('loading_and_single_request', page.evaluate("commentRequests.length===1 && document.querySelector('#commentsPanel [aria-busy]').getAttribute('aria-busy')==='true'"))
     page.evaluate("answerComments(commentPage([sampleComment('11','<img src=x onerror=alert(1)>\\n正文 & 安全',2)],'20',true))")
@@ -85,7 +86,7 @@ def exercise(page):
     page.evaluate("answerComments(commentPage([sampleComment('13','第三页')],'60',false))")
     page.wait_for_selector('[data-comment-id="13"]')
     check('terminal_page_hides_more', page.get_by_role('button',name='加载更多评论',exact=True).count()==0)
-    # Comment controls retain native Space and letter keys; arrows control playback.
+    # Comment controls retain native Space, letter keys, and scrolling.
     page.locator('#commentsToggle').focus(); page.keyboard.press('Space')
     check('space_collapses_comments_without_closing_player', page.locator('#commentsPanel').is_hidden() and page.locator('#play').evaluate("el=>el.classList.contains('on')"))
     page.keyboard.press('Enter')
@@ -98,7 +99,7 @@ def exercise(page):
         page.keyboard.press(key)
     check('comment_letters_do_not_change_video_volume_or_mode',page.evaluate('[playId,volLevel,playMode]')==before)
     page.keyboard.press('ArrowDown')
-    check('comment_arrow_down_controls_volume', page.evaluate('volLevel')==max(0,before[1]-.05))
+    check('comment_arrow_down_preserves_volume', page.evaluate('volLevel')==before[1])
     # Switch with pending root and reply requests, including returning to the same ID.
     page.evaluate("openPlay('100000001')")
     check('switch_clears_old_rows', page.locator('.comments-list > .comment').count()==0)
@@ -120,6 +121,8 @@ def exercise(page):
     page.wait_for_timeout(50)
     check('close_aborts_and_ignores_response', page.evaluate("commentRequests.at(-1).signal.aborted && !document.querySelector('[data-comment-id=\"93\"]')"))
     page.evaluate("openPlay('100000000')")
+    page.keyboard.press('m')
+    page.locator('#commentsToggle').click()
     page.evaluate("answerComments(commentPage([],'0',false))")
     page.wait_for_function("document.querySelector('#commentsPanel').textContent.includes('暂无评论')")
     check('empty_terminal_page', '暂无评论' in page.locator('#commentsPanel').inner_text())
@@ -145,7 +148,7 @@ def exercise(page):
     if not page.evaluate('!!window.chrome?.webview'):
         page.set_viewport_size({'width':390,'height':844})
         page.locator('#plcomments').scroll_into_view_if_needed()
-        check('narrow_panel_has_no_horizontal_overflow', page.evaluate("document.querySelector('#play .side').scrollWidth<=document.querySelector('#play .side').clientWidth+1"))
+        check('narrow_panel_has_no_horizontal_overflow', page.evaluate("document.querySelector('#plcomments').scrollWidth<=document.querySelector('#plcomments').clientWidth+1"))
         page.set_viewport_size({'width':1440,'height':900})
     page.locator('#plcomments').scroll_into_view_if_needed()
     # Rebuilding focused rows restores a surviving comment control.
@@ -184,13 +187,13 @@ def exercise(page):
     page.locator('#commentsToggle').focus()
     arrow_before=page.evaluate('[playId,volLevel]')
     page.keyboard.press('ArrowRight')
-    check('comment_arrow_right_switches_video',page.evaluate('playId')!=arrow_before[0])
+    check('comment_arrow_right_retains_video',page.evaluate('playId')==arrow_before[0])
     page.keyboard.press('ArrowLeft')
-    check('comment_arrow_left_switches_back',page.evaluate('playId')==arrow_before[0])
+    check('comment_arrow_left_retains_video',page.evaluate('playId')==arrow_before[0])
     page.locator('#plspeed').focus()
     page.evaluate('setVolume(.5);setPlaybackRate(1)')
     page.keyboard.press('ArrowUp')
-    check('speed_focus_arrow_up_changes_only_volume',page.evaluate('Math.abs(volLevel-.55)<1e-9 && playbackRate===1'))
+    check('speed_focus_arrow_up_changes_only_speed',page.evaluate('volLevel===.5 && playbackRate===.75'))
     return checks
 
 

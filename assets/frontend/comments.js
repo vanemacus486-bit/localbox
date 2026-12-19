@@ -3,11 +3,20 @@
   'use strict';
   const body = document.querySelector('#play .pbody');
   if (!body || document.getElementById('plcomments')) return;
+  const quick = document.getElementById('commentsToggle');
   const section = document.createElement('section');
-  section.id = 'plcomments'; section.className = 'psec comments';
-  const toggle = document.createElement('button');
-  toggle.type = 'button'; toggle.id = 'commentsToggle'; toggle.textContent = '评论区';
-  toggle.setAttribute('aria-expanded', 'false'); toggle.setAttribute('aria-controls', 'commentsPanel');
+  section.id = 'plcomments'; section.className = quick ? 'player-panel comments' : 'psec comments';
+  const toggle = quick || document.createElement('button');
+  if (!quick) {
+    toggle.type = 'button'; toggle.id = 'commentsToggle'; toggle.textContent = '评论区';
+    section.append(toggle);
+  } else {
+    section.hidden = true;
+    section.setAttribute('aria-label', '评论');
+    quick.setAttribute('aria-controls', section.id);
+  }
+  toggle.setAttribute('aria-expanded', 'false');
+  if (!quick) toggle.setAttribute('aria-controls', 'commentsPanel');
   const panel = document.createElement('div');
   panel.id = 'commentsPanel'; panel.hidden = true; panel.tabIndex = 0;
   panel.setAttribute('aria-label', '作品评论');
@@ -15,10 +24,9 @@
   status.className = 'comments-status'; status.setAttribute('role', 'status');
   const list = document.createElement('div'); list.className = 'comments-list';
   const more = document.createElement('button'); more.type = 'button'; more.hidden = true;
-  panel.append(status, list, more); section.append(toggle, panel);
-  // Keep the transport controls within reach; comments follow them in the same scroll area.
-  const controls = document.getElementById('plctl');
-  if (controls) controls.after(section); else body.append(section);
+  panel.append(status, list, more); section.append(panel);
+  if (quick) quick.closest('.player-hud').append(section);
+  else body.append(section);
   function accountScope(){
     const account = window.BRIDGE_ACCOUNT || {};
     return [account.managed, account.id || '', account.port || 9021, window.BRIDGE_AUTH || ''].join('|');
@@ -128,8 +136,13 @@
   }
   more.onclick = () => load(root, list, status, more, '');
   toggle.onclick = () => {
-    panel.hidden = !panel.hidden; toggle.setAttribute('aria-expanded', String(!panel.hidden));
-    if (panel.hidden) reset(current);
+    const closing = !panel.hidden;
+    if (!closing && quick) setPlayerMore(false);
+    if (closing && panel.contains(document.activeElement)) toggle.focus({preventScroll:true});
+    panel.hidden = closing;
+    if (quick) section.hidden = closing;
+    toggle.setAttribute('aria-expanded', String(!closing));
+    if (closing) reset(current);
     else if (current && !root.loaded) load(root, list, status, more, '');
   };
   document.addEventListener('bridge:playchange', event => reset(event.detail.id));

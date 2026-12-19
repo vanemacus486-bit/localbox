@@ -7,7 +7,8 @@ import sys
 import time
 
 from bridge_paths import DATA, PROFILE, ROOT, ACCOUNT
-from bridge_accounts import atomic_json, read_json
+from bridge_accounts import atomic_json, read_json, managed_build_command
+import bridge_progress as prog
 from urllib.parse import urlsplit
 
 SELF_URL = 'https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383'
@@ -435,6 +436,7 @@ def sync(mode='full'):
     if mode not in ('full', 'incremental', 'resume'):
         raise ValueError('无效同步模式')
     DATA.mkdir(parents=True, exist_ok=True)
+    prog.set_stage(prog.STAGE_SESSION, 0, data=DATA, account=ACCOUNT)
     state_path = DATA / 'account-sync.json'
     prior = read_json(state_path, {})
     # Only an explicit resume reuses checkpoints; new scans always start at cursor 0.
@@ -510,11 +512,24 @@ def sync(mode='full'):
         state.update(kind='build', message='正在生成本地库')
         atomic_json(state_path, state)
         import subprocess
-        subprocess.run([sys.executable, str(ROOT / 'douyin_lib.py'), '--no-covers'], cwd=ROOT, check=True)
+        subprocess.run(managed_build_command(), cwd=ROOT, check=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         message = ('增量同步完成：已追上本地记录或到达接口末页，只添加新内容'
                    if effective_mode == 'incremental' else '喜欢与收藏均已翻到接口末页')
         state.update(state='complete', message=message)
         atomic_json(state_path, state)
+        try:
+            atomic_json(directory / '.run-complete.json',
+                        {'complete': True, 'mode': effective_mode,
+                         'run': run, 'completed_at': time.time()})
+        except Exception:
+            pass
+        prog.clear(data=DATA, account=ACCOUNT)
+        try:
+            from sync_history import auto_manage
+            auto_manage(DATA)
+        except Exception:
+            pass
     except Exception as e:
         from bridge_accounts import Registry
         account = Registry().account(ACCOUNT)
@@ -527,6 +542,7 @@ def sync(mode='full'):
             save_session(account, 'unknown', message='网络或同步任务异常，暂时无法确认登录状态；可重试')
         state.update(state='failed', error='session_expired' if isinstance(e, SessionExpired) else 'incomplete', message=str(e)[:300])
         atomic_json(state_path, state)
+        prog.set_stage(prog.STAGE_ERROR, 0, data=DATA, account=ACCOUNT)
         raise
 
 
@@ -543,7 +559,8 @@ def main():
             check_session()
         elif args.command == 'rebuild':
             import subprocess
-            subprocess.run([sys.executable, str(ROOT / 'douyin_lib.py'), '--no-covers'], cwd=ROOT, check=True)
+            subprocess.run(managed_build_command(), cwd=ROOT, check=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         else:
             sync(args.mode)
         return 0
@@ -551,6 +568,8 @@ def main():
         if args.command == 'login':
             message = '官方登录页面加载或验证失败，请检查网络后重试' if isinstance(e, PlaywrightError) else str(e)[:300]
             atomic_json(DATA / 'login-error.json', {'message': message, 'error': 'cancelled' if isinstance(e, Cancelled) else 'session_expired' if isinstance(e, SessionExpired) else 'login_failed'})
+        elif args.command in ('sync', 'rebuild'):
+            prog.set_stage(prog.STAGE_ERROR, 0, data=DATA, account=ACCOUNT)
         return 1
 
 

@@ -24,11 +24,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+from bridge_ledger import lock_for
 import time
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-from bridge_paths import DATA, CATEGORIES
+from bridge_paths import DATA, CATEGORIES, local_call
 FILE = CATEGORIES
 LOG = DATA / "cats_rebuild.log"
 
@@ -101,6 +103,9 @@ def _entry(cid: str, label: str, rule: dict, builtin: bool, overridden: bool) ->
 
 def state() -> list:
     """合并后的分类规则（内置 + categories.json），页面「规则」面板读它。"""
+    result = local_call('rules', {}, base=FILE.parent.resolve())
+    if result is not None:
+        return result
     import douyin_lib as dl
     overridden = set()
     for c in _load_file().get("categories", []):
@@ -166,6 +171,16 @@ def save(payload: dict) -> dict:
     是「缺字段 = 空表」，所以写盘时必须写全）。
     """
     cid = _norm_id(payload.get("id"))
+    if cid in {'fav', 'like', 'bin', 'constructor', 'prototype'}:
+        raise ValueError('分类 key 与保留名称冲突')
+    result = local_call('save', payload, base=FILE.parent.resolve())
+    if result is not None:
+        return result
+    with lock_for(FILE.parent / "douyin_data" / "exclude.json"), _LOCK:
+        return _save_rule(cid, payload)
+
+
+def _draft_rule(cid, payload):
     cur = _find(cid) or dict({"id": cid, "label": cid, "hint": "", "builtin": False,
                               "overridden": False, **{f: [] for f in WORDS}, **DEFAULTS})
     entry = dict(cur)
@@ -180,23 +195,92 @@ def save(payload: dict) -> dict:
     for f in NUMS:
         if f in payload:
             entry[f] = _num(f, payload[f])
-    with _LOCK:
-        raw = _load_file()
-        cats = [c for c in raw.get("categories", []) if isinstance(c, dict)]
-        row = {"id": cid, "label": entry["label"], "hint": entry["hint"]}
-        for f in WORDS:
-            row[f] = entry[f]
-        for f in NUMS:
-            row[f] = entry[f]
-        for i, c in enumerate(cats):
-            if str(c.get("id") or "").strip() == cid:
-                cats[i] = row
-                break
-        else:
-            cats.append(row)
-        raw["categories"] = cats
-        _save_file(raw)
+    return entry
+
+
+def _save_rule(cid, payload):
+    entry = _draft_rule(cid, payload)
+    raw = _load_file()
+    cats = [c for c in raw.get("categories", []) if isinstance(c, dict)]
+    row = {"id": cid, "label": entry["label"], "hint": entry["hint"]}
+    for f in WORDS:
+        row[f] = entry[f]
+    for f in NUMS:
+        row[f] = entry[f]
+    for i, c in enumerate(cats):
+        if str(c.get("id") or "").strip() == cid:
+            cats[i] = row
+            break
+    else:
+        cats.append(row)
+    raw["categories"] = cats
+    _save_file(raw)
     return _find(cid) or entry
+
+
+def preview(payload: dict) -> dict:
+    """Read account-scoped inputs using the builder's normalization and scorer."""
+    if DATA == FILE.parent / 'douyin_data':
+        result = local_call('preview', payload, base=FILE.parent.resolve())
+        if result is not None:
+            return result
+    import bridge_exclude
+    import douyin_lib as dl
+
+    cid = _norm_id(payload.get("id"))
+    with _LOCK:
+        rule = _draft_rule(cid, payload)
+    fav = dl.load_rows(DATA / "favorites.json", "fav")
+    like = dl.load_rows(DATA / "likes.json", "like")
+    dl.move_to_bin(fav, like)
+    removed = bridge_exclude.ids(cid)
+    # The builder uses the first occurrence of each ID, with favorites first.
+    rows = {}
+    for source in (fav, like):
+        for row in source:
+            aid = row["aweme_id"]
+            if aid not in removed:
+                rows.setdefault(aid, row)
+    if payload.get("suggestions") is True:
+        return {"suggestions": _suggestions(rows.values(), rule)}
+
+    hits = dl._cat_hits(rows.values(), rule)
+    return {"count": len(hits), "samples": [
+        {"id": row["aweme_id"], "title": row["desc"], "author": row["author"], "hit": row["hit"]}
+        for row in hits[:5]
+    ]}
+
+
+_HASHTAG = re.compile(r"[#＃]([^\W_][\w-]{1,39})")
+_TITLE_WORD = re.compile(r"[^\W_]+")
+
+
+def _suggestions(rows, rule):
+    """Rank terms by distinct works, preferring the draft name when present."""
+    tags, words = Counter(), Counter()
+    label = rule["label"].lower()
+    named = len(label) >= 2 and label != rule["id"] and _words(label) == [label]
+    used = {term.lower() for term in rule["tags"] + rule["kw"]}
+    for row in rows:
+        desc = row["desc"].lower()
+        tags.update(set(_HASHTAG.findall(desc)))
+        title = _HASHTAG.sub(" ", desc)
+        tokens = {term for term in _TITLE_WORD.findall(title) if 2 <= len(term) <= 20}
+        if named and label in title:
+            tokens.add(label)
+        words.update(tokens)
+    candidates = [
+        (term, count, source)
+        for source, counts in (("tag", tags), ("title", words))
+        for term, count in counts.items()
+        if term not in used and (source == "tag" or (term not in tags and (count >= 2 or term == label)))
+    ]
+    candidates.sort(key=lambda item: (
+        not (named and label in item[0]),
+        -item[1], item[2], item[0],
+    ))
+    return [{"term": term, "count": count, "source": source}
+            for term, count, source in candidates[:8]]
 
 
 def delete(cid) -> dict:
@@ -206,7 +290,10 @@ def delete(cid) -> dict:
     所以对内置分类这个动作叫「恢复内置规则」；自定义分类删掉就真的没了。
     """
     cid = _norm_id(cid)
-    with _LOCK:
+    result = local_call('delete', {'id': cid}, base=FILE.parent.resolve())
+    if result is not None:
+        return result
+    with lock_for(FILE.parent / "douyin_data" / "exclude.json"), _LOCK:
         raw = _load_file()
         cats = [c for c in raw.get("categories", []) if isinstance(c, dict)]
         keep = [c for c in cats if str(c.get("id") or "").strip() != cid]

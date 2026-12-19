@@ -4,16 +4,160 @@ const BATCH_META = __BATCHES__;               // {fav:[{name,ids}...], hot:[...]
 // 分类（2026-10-25）：只有一栏、自动挑；标签名和"怎么挑的"都由脚本给，页面不写死规则。
 const CAT_META = __CATS__;                    // {hot:{label, hint, terms:[...]}}
 const CAT_KEYS = Object.keys(CAT_META);       // ['hot'] 或 ['hot','dance_only',...]
-const TABS = ['fav','hot','like','bin','follow']; // 保留原有数字键顺序，5 = 本地关注
+// 收藏夹只剩一个（2026-12-13 用户拍板）：常量必须放在所有使用者之前
+// 2026-12-13 用户拍板：收藏夹只保留**一个**「一条收藏夹」，不再分格子。
+// 老数据（version 1 的多夹子）在读取时合并成一份，同一作品只留一条。
+const CLIP_ID = 'one';
+const CLIP_NAME = '一条收藏夹';
+function clipFolder(){ return {id: CLIP_ID, name: CLIP_NAME, order: 0, createdAt: 0}; }
+const TABS = ['fav','hot','like','bin','follow','recent','clips']; // 1-5 保留原有数字键，6 = 最近播放，7 = 收藏夹
+// 账号服务以当前页面的账号为准。旧无账号页面继续使用浏览器存储。
+const personalAccount = window.BRIDGE_ACCOUNT?.managed && window.BRIDGE_ACCOUNT.id
+  ? {...window.BRIDGE_ACCOUNT} : null;
+let personalData = {};
+let personalRevision;
+let personalReady = false;
+let personalLoading = false;
+let personalNeedsMigration = false;
+let personalCanMigrate = true;
+let personalConflict = false;
+let personalSaveFailed = false;
+let personalAction = '';
+const personalActionLabel = {backup: '正在备份…', restore: '正在恢复…', switch: '正在切换账号…'};
+const personalErrorLabel = {
+  revision_conflict: '其他窗口已保存更改。重试会读取最新版本，再保存本窗口的操作。',
+  backup_not_found: '找不到该备份文件。',
+  invalid_backup_path: '备份文件路径无效。',
+  invalid_backup: '文件不是有效的 Local Box 备份。',
+  backup_account_mismatch: '备份属于其他账号。',
+  unknown_account: '此页面尚未登记账号。',
+  local_busy: '本地资料库正在处理其他任务，请稍后重试。'
+};
+let personalError = '';
+let personalResult = '';
+let personalTimer;
+let personalSaving;
+const personalPending = [];
+const personalSettings = {
+  'bridge.theme': 'theme', 'bridge.cols': 'columns', 'bridge.setwide': 'settingsWide',
+  'bridge.sidebar.collapsed': 'sidebarCollapsed', 'bridge.vol': 'volume', 'bridge.rot.per': 'rotation'
+};
+function personalObject(value){ return value !== null && typeof value === 'object' && !Array.isArray(value); }
+function personalDirty(){ return personalNeedsMigration || personalPending.length > 0; }
+function personalOwner(){
+  const current = window.BRIDGE_ACCOUNT;
+  return current?.managed && current.id === personalAccount.id && current.managerToken === personalAccount.managerToken;
+}
+async function personalRequest(action, body = {}){
+  if (!personalOwner()) throw new Error('页面账号已变化，请重新进入资料库。');
+  if (window.bridgeServicesReady) await window.bridgeServicesReady();
+  if (!personalOwner()) throw new Error('页面账号已变化，请重新进入资料库。');
+  const response = await fetch('http://127.0.0.1:' + (personalAccount.managerPort || 9022) + '/personal/' + action, {
+    method: 'POST',
+    headers: {'X-Bridge-Token': personalAccount.managerToken, 'Content-Type': 'application/json'},
+    body: JSON.stringify({...body, account: personalAccount.id}),
+    signal: AbortSignal.timeout(15000)
+  });
+  const result = response.status === 204 ? {} : await response.json().catch(() => null);
+  if (!personalOwner()) throw new Error('页面账号已变化，请重新进入资料库。');
+  if (!response.ok || !personalObject(result) || (action === 'load' ? result.ok !== true : result.ok === false)) {
+    const code = result?.error;
+    const message = Object.hasOwn(personalErrorLabel, code) ? personalErrorLabel[code] : result?.message || code;
+    const error = new Error(message || '账号服务请求失败（' + response.status + '）');
+    error.code = code;
+    error.conflict = code === 'revision_conflict' || response.status === 412 ||
+      (response.status === 409 && (!code || Object.hasOwn(result, 'revision')));
+    throw error;
+  }
+  return result;
+}
+function personalFailure(label, error){
+  personalError = label + '：' + (error.message || String(error));
+  paintPersonalStatus();
+  toast(personalError, {ms: 10000});
+}
+function personalEditAllowed(){
+  if (!personalAccount) return true;
+  if (personalReady && !personalAction && personalOwner()) return true;
+  toast(personalError || (personalAction ? '请等待个人数据操作完成。' : '个人数据尚未载入，请稍后重试。'));
+  return false;
+}
+function queuePersonal(change){
+  if (!personalOwner() || personalAction === 'restore' || personalAction === 'switch') return;
+  personalPending.push(change);
+  personalData = change(personalData);
+  if (personalReady && !personalConflict && !personalSaveFailed && !personalSaving) {
+    clearTimeout(personalTimer);
+    personalTimer = setTimeout(flushPersonal, 350);
+  }
+  paintPersonalStatus();
+}
+function changePersonalField(key, update){
+  queuePersonal(data => ({...data, [key]: update(data[key])}));
+}
+function readPersonalSetting(key){
+  if (!personalAccount) return localStorage.getItem(key);
+  const value = personalData.settings?.[personalSettings[key]];
+  if (value == null) return null;
+  return key === 'bridge.theme' ? value : typeof value === 'boolean' ? String(Number(value)) : JSON.stringify(value);
+}
+function writePersonalSetting(key, value){
+  if (!personalAccount) {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+    return;
+  }
+  const stored = value == null || key === 'bridge.theme' ? value : JSON.parse(value);
+  const field = personalSettings[key];
+  changePersonalField('settings', settings => ({...settings, [field]: stored}));
+}
+async function flushPersonal(){
+  if (!personalAccount || !personalDirty()) return true;
+  if (!personalReady || personalConflict || !personalOwner()) return false;
+  if (personalSaving) return personalSaving;
+  clearTimeout(personalTimer);
+  personalSaving = (async () => {
+    try {
+      while (personalDirty()) {
+        const count = personalPending.length;
+        const result = await personalRequest('save', {data: personalData, revision: personalRevision});
+        if (result.revision == null) throw new Error('账号服务未返回保存版本。');
+        personalRevision = result.revision;
+        personalPending.splice(0, count);
+        personalNeedsMigration = false;
+        personalCanMigrate = false;
+      }
+      personalSaveFailed = false;
+      personalError = '';
+      return true;
+    } catch (error) {
+      personalSaveFailed = true;
+      personalConflict = !!error.conflict;
+      personalFailure('个人数据未保存', error);
+      return false;
+    } finally {
+      personalSaving = null;
+      paintPersonalStatus();
+    }
+  })();
+  return personalSaving;
+}
 const FOLLOW_KEY = 'bridge.following.v1';
 function readFollowing(){
   try {
-    const value = JSON.parse(localStorage.getItem(FOLLOW_KEY) || '[]');
+    const value = personalAccount ? personalData.following : JSON.parse(localStorage.getItem(FOLLOW_KEY) || '[]');
     return new Set(Array.isArray(value) ? value.filter(uid => typeof uid === 'string' && uid.trim()) : []);
   } catch(e){ return new Set(); }
 }
 let following = readFollowing();
 DATA.follow = [];
+// 用户自建数据在运行时按本页账号装载。
+DATA.recent = [];
+DATA.clips = [];
+// 账号作用域前缀：非 legacy 账号的键挂在 bridge.account.<id>.* 下（legacy 用无前缀键）
+function acctPref(id = window.BRIDGE_ACCOUNT?.id){
+  return id && id !== 'legacy' ? 'bridge.account.' + id + '.' : '';
+}
 const followTab = document.createElement('button');
 followTab.className = 'tab'; followTab.dataset.tab = 'follow';
 followTab.title = '已关注作者的本地收藏和喜欢；不抓取新作品、不关联账号关注';
@@ -32,6 +176,10 @@ document.getElementById('tabs').appendChild(followTab);
   sidebar.innerHTML = '<div class="sidebar-top"><span class="sidebar-heading">资料库</span><div class="sidebar-tools"></div></div>' +
     '<div class="sidebar-updates" role="group" aria-label="更新资料库"></div>' +
     '<nav class="sidebar-nav" aria-label="资料库导航"></nav>' +
+    '<div class="sidebar-divider" role="separator" aria-hidden="true"></div>' +
+    '<div class="sidebar-cats" aria-label="分类"><div class="sidebar-cats-head"><span class="sidebar-cats-title">分类</span>' +
+    '<button type="button" class="sidebar-cats-add" id="sidebarCatsAdd" title="新建分类（写入 categories.json，保存后自动重建）" aria-label="新建分类">＋</button></div>' +
+    '<div class="sidebar-cats-inner" id="sidebarCatsInner"></div></div>' +
     '<div class="sidebar-bottom"></div>';
   const tools = sidebar.querySelector('.sidebar-tools');
   const searchButton = document.getElementById('searchBtn');
@@ -68,19 +216,43 @@ document.getElementById('tabs').appendChild(followTab);
     text.append(title, subtitle); button.append(text); syncOptions.append(button);
   });
   updates.append(document.getElementById('updbox'));
-  sidebar.querySelector('.sidebar-nav').append(document.getElementById('tabs'));
+  // 先持引用再搬：append 进未挂载的 sidebar 之后，document.getElementById('tabs') 就找不到它了（BR-0031）
+  const tabsBox = document.getElementById('tabs');
+  sidebar.querySelector('.sidebar-nav').append(tabsBox);
   const icons = {
     fav:'<path d="M6 4h12v17l-6-4-6 4z"/>',
     hot:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     like:'<path d="M20.8 5.8a5.3 5.3 0 0 0-7.5 0L12 7.1l-1.3-1.3a5.3 5.3 0 0 0-7.5 7.5L12 22l8.8-8.7a5.3 5.3 0 0 0 0-7.5z" transform="translate(1 0) scale(.92)"/>',
     bin:'<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>',
-    follow:'<circle cx="9" cy="8" r="4"/><path d="M2 21v-2a7 7 0 0 1 14 0v2m2-15a4 4 0 0 1 0 8m1 3a5 5 0 0 1 3 4"/>'
+    follow:'<circle cx="9" cy="8" r="4"/><path d="M2 21v-2a7 7 0 0 1 14 0v2m2-15a4 4 0 0 1 0 8m1 3a5 5 0 0 1 3 4"/>',
+    recent:'<circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.8 1.7"/>',
+    clips:'<path d="M3 7h6l2 2h10v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>'
   };
   sidebar.querySelectorAll('.tab').forEach(button => {
     const key = button.dataset.tab;
     if (key === 'bin' && button.firstChild.nodeType === Node.TEXT_NODE) button.firstChild.textContent = '回收';
     button.insertAdjacentHTML('afterbegin', icon(icons[key] || icons.hot));
   });
+  // 最近播放 / 收藏夹：运行时追加（HTML 里没有，不进构建载荷），排在「关注」后面
+  const mkTab = (key2, text, count, title) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'tab'; b.dataset.tab = key2; b.title = title;
+    b.innerHTML = icon(icons[key2]) + text + '<span id="' + count + '">0</span>';
+    tabsBox.appendChild(b);
+  };
+  mkTab('recent', '观看历史', 'n-recent', '按日期查看观看历史');
+  mkTab('clips', CLIP_NAME, 'n-clips', '一条收藏夹：点一下收入，再点一下移出');
+  // 「回收」移到底部（设置之上）：先持引用再移动（BR-0031），.tab 全局点击绑定挂在节点上，移动后仍生效
+  const binTab = sidebar.querySelector('.tab[data-tab="bin"]');
+  const bottomBox = sidebar.querySelector('.sidebar-bottom');
+  bottomBox.append(binTab);
+  // 窄屏点「回收」和点导航标签一样自动收起
+  bottomBox.addEventListener('click', event => {
+    if (event.target.closest('.tab') && matchMedia('(max-width: 760px)').matches) setCollapsed(true, false, true);
+  });
+  // 「分类」标题行右侧的 ＋：和顶部 #catAdd 共用同一入口（新建规则面板）
+  const catsAdd = sidebar.querySelector('.sidebar-cats-add');
+  if (catsAdd) catsAdd.addEventListener('click', () => openCatRule(null));
   const settings = document.getElementById('setopen');
   settings.classList.add('sidebar-settings');
   const settingsLabel = document.createElement('span'); settingsLabel.textContent = '设置';
@@ -98,8 +270,11 @@ document.getElementById('tabs').appendChild(followTab);
   const bar = document.getElementById('bar');
   const heading = document.createElement('div'); heading.className = 'view-heading';
   heading.innerHTML = '<h1 id="viewTitle">收藏</h1>';
-  heading.append(document.querySelector('nav.sub > .where'));
   bar.insertBefore(heading, bar.querySelector('.searchline'));
+  // 搜索框常显，占原来「第 N 批」那个位置（原先要按 / 或点放大镜才出现，不显眼）。
+  heading.append(document.getElementById('searchline'));
+  // 位置胶囊从导航行挪到排序行右侧：排序在左、位置在右，同一排。
+  placeWhere();
   const brand = bar.querySelector('.brand'); brand.setAttribute('aria-label', 'Local Box');
   if (!brand.querySelector('svg,img')) brand.insertAdjacentHTML('afterbegin', icon('<path d="M3 17 9 6l5 8 7-7v11H3z"/>'));
   brand.querySelector('h1').hidden = true;
@@ -111,27 +286,44 @@ document.getElementById('tabs').appendChild(followTab);
     sidebar.setAttribute('aria-hidden', String(collapsed));
     reopen.setAttribute('aria-expanded', String(!collapsed));
     close.setAttribute('aria-expanded', String(!collapsed));
-    if (save) { try { localStorage.setItem(key, collapsed ? '1' : '0'); } catch(e){} }
+    if (save && !narrowLibrary.matches) { try { writePersonalSetting(key, collapsed ? '1' : '0'); } catch(e){ toast('侧栏偏好未保存。'); } }
     if (focus) (collapsed ? reopen : close).focus();
     window.dispatchEvent(new Event('resize'));
   }
-  let saved = null;
-  try { saved = localStorage.getItem(key); } catch(e){}
-  setCollapsed(saved === '1' || (saved === null && matchMedia('(max-width: 760px)').matches), false, false);
-  close.onclick = () => setCollapsed(true, true, true);
-  scrim.onclick = () => setCollapsed(true, true, true);
-  reopen.onclick = () => setCollapsed(false, true, true);
+  const narrowLibrary = matchMedia('(max-width: 760px)');
+  function applySidebarPreference(){
+    setCollapsed(narrowLibrary.matches || readPersonalSetting(key) === '1', false, false);
+  }
+  narrowLibrary.addEventListener('change', applySidebarPreference);
+  try { applySidebarPreference(); } catch(e){ setCollapsed(false, false, false); }
+  document.addEventListener('bridge:personal-loaded', applySidebarPreference);
+  close.onclick = () => setCollapsed(true, !personalAccount || personalEditAllowed(), true);
+  scrim.onclick = close.onclick;
+  reopen.onclick = () => setCollapsed(false, !personalAccount || personalEditAllowed(), true);
   sidebar.querySelector('.sidebar-nav').addEventListener('click', event => {
     if (event.target.closest('.tab') && matchMedia('(max-width: 760px)').matches) setCollapsed(true, false, true);
   });
+  // 分类区（下半段）同 .tab：移动端点分类后自动收起侧栏让出内容区
+  sidebar.querySelector('.sidebar-cats').addEventListener('click', event => {
+    if (event.target.closest('.cat-nav') && matchMedia('(max-width: 760px)').matches) setCollapsed(true, false, true);
+  });
   sidebar.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { event.preventDefault(); setCollapsed(true, true, true); }
+    if (event.key === 'Escape') { event.preventDefault(); close.onclick(); }
   });
 })();
 
+// 位置胶囊（#where + 换批按钮）归到排序行右侧；排序行还不存在（旧生成页）时先留在标题区，
+// 等 initSortBar 建好行再调用一次。移动的是原节点，ID 和监听都不变（BR-0031：先持有引用再移动）。
+function placeWhere(){
+  const where = document.querySelector('nav.sub > .where') || document.querySelector('.view-heading .where');
+  const bar = document.getElementById('sortBar');
+  if (!where || !bar || where.parentNode === bar) return;
+  bar.append(where);
+}
+
 // Keep concise help in existing generated pages without replacing their shell or controls.
 (function initConciseCopy(){
-  const sections = [["外观",["切换后立即生效，自动记住选择。"]],["每行视频数",["<b>4 列</b>看细节，<b>8 列</b>快速浏览；「默认」随窗口调整。窄于 680px 时固定为 4 列。"]],["这一页",["切换标签会保留各自的浏览位置和筛选，手动刷新会重置。<b>主题、列数和旋转记忆会保留。</b>"]],["播放方式",["点封面或标题即可<b>页内播放</b>。播放服务未连接时，使用抖音官方播放器。","官方播放器需点画面开始播放；快捷键失效时，点右侧信息栏或按 <kbd>Tab</kbd> 移回焦点。","点画面暂停或继续；进度、音量和换条在右栏。图集和实况会自动播放动图与配乐。","<b>顺序</b>：从新到旧，跨批次、季度和年份连续播放。<b>单条循环</b>：重复当前作品。搜索时仅播放筛选结果。","<b>漫游</b>：在当前库中随机播放，一轮内不重复。搜索时限于筛选结果；上一条返回刚看过的作品。","右栏可打开抖音原页或复制链接；点文案、标签可复制。"]],["放不出来的怎么办",["加载失败会尝试跳过，连续失败时暂停。可点<b>「重试这一条」</b>，或检查服务和登录状态。"]],["时间导航与批次",["按<b>年份 → 季度 → 批次</b>定位，顺序从新到旧。<b>1/4</b> 表示本季第 1 批，共 4 批。"]],["分类（<kbd>2</kbd>）",["按规则从<b>收藏与喜欢</b>筛选作品，不复制或移动原数据。支持搜索、播放和漫游。","按标签、关键词和权重评分，达到门槛即入选；命中排除词则不收录。卡片下方显示命中理由，点击可搜索。","点<b>「规则」</b>编辑，保存后自动重建；点<b>「＋ 标签」</b>新建分类。自建分类可删除，内置分类只能恢复默认规则。"]],["回收站（<kbd>4</kbd>）",["播放查询确认已删除或转私密的作品会自动归档，重建后从本地收藏与喜欢中移出。","<b>仅供查看，暂不支持恢复。</b>点卡片可打开抖音原页。"]],["更新库 / 全量重扫",["<b>更新库</b>：后台增量同步喜欢与收藏，只添加新内容。","<b>全量重扫</b>：完整扫描收藏，移出已取消的收藏；喜欢仍为增量。写库前自动备份，扫描不完整或数量异常时改为只增不减。","侧栏显示进度，完成后自动刷新；播放或查看设置时延后刷新。"]],["已移出（分类）",["点<b>「移出」</b>或按 <kbd>X</kbd> 移出单条；点<b>「移出作者」</b>批量移出当前分类中的作品。<b>收藏与喜欢不受影响。</b>可在下方恢复。"]]];
+  const sections = [["外观",["切换后立即生效，自动记住选择。"]],["每行视频数",["<b>4 列</b>看细节，<b>8 列</b>快速浏览；「默认」随窗口调整。窄于 680px 时固定为 4 列。"]],["这一页",["切换标签会保留各自的浏览位置和筛选，手动刷新会重置。<b>主题、列数、音量和旋转记忆会保留。</b>"]],["播放方式",["点封面或标题即可<b>页内播放</b>。播放服务未连接时，使用抖音官方播放器。","官方播放器需点画面开始播放；快捷键失效时，点右侧信息栏或按 <kbd>Tab</kbd> 移回焦点。","点画面暂停或继续；进度、音量和换条在右栏。图集和实况会自动播放动图与配乐。","<b>顺序</b>：从新到旧，跨批次、季度和年份连续播放。<b>单条循环</b>：重复当前作品。搜索时仅播放筛选结果。","<b>漫游</b>：在当前库中随机播放，一轮内不重复。搜索时限于筛选结果；上一条返回刚看过的作品。","右栏可打开抖音原页或复制链接；点文案、标签可复制。"]],["放不出来的怎么办",["加载失败会尝试跳过，连续失败时暂停。可点<b>「重试这一条」</b>，或检查服务和登录状态。"]],["时间导航与批次",["按<b>年份 → 季度 → 批次</b>定位，顺序从新到旧。<b>1/4</b> 表示本季第 1 批，共 4 批。"]],["分类（<kbd>2</kbd>）",["按规则从<b>收藏与喜欢</b>筛选作品，不复制或移动原数据。支持搜索、播放和漫游。","按标签、关键词和权重评分，达到门槛即入选；命中排除词则不收录。卡片下方显示命中理由，点击可搜索。","点<b>「规则」</b>编辑，保存后自动重建；点<b>「＋ 标签」</b>新建分类。自建分类可删除，内置分类只能恢复默认规则。"]],["回收站（<kbd>4</kbd>）",["播放查询确认已删除或转私密的作品会自动归档，重建后从本地收藏与喜欢中移出。","<b>仅供查看，暂不支持恢复。</b>点卡片可打开抖音原页。"]],["更新库 / 全量重扫",["<b>更新库</b>：后台增量同步喜欢与收藏，只添加新内容。","<b>全量重扫</b>：完整扫描收藏，移出已取消的收藏；喜欢仍为增量。写库前自动备份，扫描不完整或数量异常时改为只增不减。","侧栏显示进度，完成后自动刷新；播放或查看设置时延后刷新。"]],["已移出（分类）",["点<b>「移出」</b>或按 <kbd>X</kbd> 移出单条；点<b>「移出作者」</b>批量移出当前分类中的作品。<b>收藏与喜欢不受影响。</b>可在下方恢复。"]]];
   document.querySelectorAll('#set .sec').forEach(section=>{
     const heading=section.querySelector('h3');
     const entry=heading&&sections.find(([label])=>heading.innerHTML===label);
@@ -140,7 +332,7 @@ document.getElementById('tabs').appendChild(followTab);
     const paragraphs=section.querySelectorAll(':scope > p:not([id])');
     entry[1].forEach((text,i)=>{if(paragraphs[i])paragraphs[i].innerHTML=text;});
   });
-  const copies = [["「跟随系统」= 跟随 Windows 的浅色 / 深色设置，切换系统主题时页面会跟着变","跟随 Windows 主题自动切换"],["选过就记住：刷新、重建 Bridge.html 都还在；「默认」= 跟着窗口宽度","自动记住选择"],["把焦点卡<b>移出分类</b>（只有分类页有；写进 <code>douyin_data\\exclude.json</code>，重建后连计数一起消失）","移出当前分类；不影响收藏与喜欢"],["页内播放一张（<kbd>Shift</kbd>+<kbd>O</kbd> 去抖音原页）","页内播放；<kbd>Shift</kbd>+<kbd>O</kbd> 打开抖音原页"],["搜索标题、作者、标签（搜索时批导航暂停 —— 命中结果是跨批次的，先 <kbd>Esc</kbd> 清掉）","搜索标题、作者、标签；清除筛选后可换批"],["打开这个设置","打开设置"],["音量 +5% / −5%（右栏那根音量条会跟着动；官方播放器兜底时不可用，得在播放器里调）","音量 ±5%；官方播放器内需手动调整"],["静音开 / 关（再往上调音量会自动取消静音）","切换静音；增大音量会取消静音"],["暂停 / 继续 —— <b>点画面也行</b>（图集、实况：播 / 停当前这张的动图）","暂停 / 继续，也可<b>点画面</b>；图集控制当前动图"],["旋转画面 90°（横躺的素材转正）。转到合适角度后点右栏的 <b>⇲</b> 就<b>只记住这一条</b> —— 以后播它还是这个角度，其他视频不受影响；存在本地，重建页面 / 关掉浏览器都还在；再点一次取消","旋转画面 90°；点右栏<b>「记住旋转角度」</b>仅保存本条，再点取消"],["关弹层（全屏时先退全屏，不关弹层）","关闭播放；全屏时先退出全屏"],["显示名（页面上那个标签）","分类名称"],["key（英文小写，存进 categories.json）","分类标识（英文小写）"],["一句话说明（标签 hover 与这里顶部显示）","分类说明"],["强信号标签 tags · 命中一个就按下面「tags 分」加分（逗号或换行分隔）","标签 · 按「tags 分」计分，逗号或换行分隔"],["文案关键词 kw · 弱信号（只按「kw 分」加分，通常凑不够门槛）","文案关键词 · 按「kw 分」计分"],["排除词 neg · 命中任意一条直接不收","排除词 · 命中任一项即排除"],["删除这个标签","删除标签"],["搜索标题 / 作者 · Esc 关闭","搜索标题 / 作者"]];
+  const copies = [["「跟随系统」= 跟随 Windows 的浅色 / 深色设置，切换系统主题时页面会跟着变","跟随 Windows 主题自动切换"],["选过就记住：刷新、重建 Bridge.html 都还在；「默认」= 跟着窗口宽度","自动记住选择"],["把焦点卡<b>移出分类</b>（只有分类页有；写进 <code>douyin_data\\exclude.json</code>，重建后连计数一起消失）","移出当前分类；不影响收藏与喜欢"],["页内播放一张（<kbd>Shift</kbd>+<kbd>O</kbd> 去抖音原页）","页内播放；<kbd>Shift</kbd>+<kbd>O</kbd> 打开抖音原页"],["搜索标题、作者、标签（搜索时批导航暂停 —— 命中结果是跨批次的，先 <kbd>Esc</kbd> 清掉）","搜索标题、作者、标签；清除筛选后可换批"],["打开这个设置","打开设置"],["音量 +5% / −5%（右栏那根音量条会跟着动；官方播放器兜底时不可用，得在播放器里调）","音量 ±5%；官方播放器内需手动调整"],["静音开 / 关（再往上调音量会自动取消静音）","切换静音；增大音量会取消静音"],["暂停 / 继续 —— <b>点画面也行</b>（图集、实况：播 / 停当前这张的动图）","暂停 / 继续，也可<b>点画面</b>；图集控制当前动图"],["旋转画面 90°（横躺的素材转正）。转到合适角度后点右栏的 <b>⇲</b> 就<b>只记住这一条</b> —— 以后播它还是这个角度，其他视频不受影响；存在本地，重建页面 / 关掉浏览器都还在；再点一次取消","旋转画面 90°；点右栏<b>「记住旋转角度」</b>仅保存本条，再点取消"],["关弹层（全屏时先退全屏，不关弹层）","关闭播放并返回列表"],["全屏时按 <kbd>Esc</kbd> 先退出全屏。","全屏时按 <kbd>Esc</kbd> 返回列表。"],["显示名（页面上那个标签）","分类名称"],["key（英文小写，存进 categories.json）","分类标识（英文小写）"],["一句话说明（标签 hover 与这里顶部显示）","分类说明"],["强信号标签 tags · 命中一个就按下面「tags 分」加分（逗号或换行分隔）","标签 · 按「tags 分」计分，逗号或换行分隔"],["文案关键词 kw · 弱信号（只按「kw 分」加分，通常凑不够门槛）","文案关键词 · 按「kw 分」计分"],["排除词 neg · 命中任意一条直接不收","排除词 · 命中任一项即排除"],["删除这个标签","删除标签"],["搜索标题 / 作者 · Esc 关闭","搜索标题 / 作者"]];
   document.querySelectorAll('#set .note,#set .kv > span:not(.k),#catrule label > span').forEach(node=>{
     const entry=copies.find(([old])=>node.innerHTML===old);
     if(entry)node.innerHTML=entry[1];
@@ -156,7 +348,7 @@ document.getElementById('tabs').appendChild(followTab);
 })();
 
 const CatLabel = (CAT_META.hot && CAT_META.hot.label) || '分类';
-const LABEL = {fav:'收藏', hot:CatLabel, like:'喜欢', bin:'回收站', follow:'关注'};
+const LABEL = {fav:'收藏', hot:CatLabel, like:'喜欢', bin:'回收站', follow:'关注', recent:'观看历史', clips:CLIP_NAME};
 // 分类子标签：当前显示的子分类 key（'hot' 或用户自定义的任意 key）
 let catKey = CAT_KEYS[0] || 'hot';
 const PROTOCOL = __PROTOCOL__;
@@ -189,7 +381,7 @@ function launchBridge(uri){
   });
 })();
 
-const BUILD = __BUILD__;                      // 本页构建时刻（epoch 秒），跟 stamp.png 的尺寸对暗号
+const BUILD = __BUILD__;                      // 本页的构建序号（单调递增，跟 stamp.png 的尺寸对暗号）
 
 const IDX = {}, BATCHES = {};
 const ROAMB = {};             // Initialize before any following rebuild can invalidate it.
@@ -202,15 +394,23 @@ for (const t of TABS.concat(CAT_KEYS)) {
     items: b.ids.map(i => IDX[t][i]).filter(Boolean)
   }));
 }
+// 四档快排：null（默认，=现状"当前一批"原序 + keyed-diff 快路，零行为变化，守回归闸）
+//   'new' 最新＝全部季度按"新季在上"堆叠下滑；'old' 最早＝"老季在上"；
+//   'hot' 最热＝跨全部季度按点赞降序平铺；'long' 最长＝跨全部季度按时长降序平铺。
+// 只有点了档（非 null）才启用跨季/全局渲染；搜索态下整组禁用（命中跨批，排序无意义，同换批）。
+const SORT_MODES = ['new','old','hot','long'];
+const SORT_LABEL = {new:'最新', old:'最早', hot:'最热', long:'最长'};
 // 分类子标签：每个分类 key 各记一套批次/焦点/搜索词
 const CAT_ST = {};
-for (const k of CAT_KEYS) CAT_ST[k] = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0};
+for (const k of CAT_KEYS) CAT_ST[k] = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
 // 每个标签各记一套位置（批次/焦点/搜索词），切回时不丢
 // 每个标签各记一套：批次 / 焦点 / 搜索词 / 搜索页 / 滚到哪（sy）。全在内存里，刷新即丢
-const ST = {fav:{batch:0, focus:null, q:'', duration:'all', spage:0, sy:0},
-            hot:CAT_ST[catKey] || {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0},
-            like:{batch:0, focus:null, q:'', duration:'all', spage:0, sy:0}, bin:{batch:0, focus:null, q:'', duration:'all', spage:0, sy:0}};
-ST.follow = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0};
+const ST = {fav:{batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null},
+            hot:CAT_ST[catKey] || {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null},
+            like:{batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null}, bin:{batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null}};
+ST.follow = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
+ST.recent = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
+ST.clips = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
 let tab = 'fav';
 const SEARCH_CAP = 300;   // 命中上万条时一次渲染会卡死，只展示前 N 条
 
@@ -233,9 +433,12 @@ function copyText(t){
   const legacy = () => {
     const ta = document.createElement('textarea');
     ta.value = t; ta.style.cssText = 'position:fixed;left:-9999px;top:0';
-    document.body.appendChild(ta); ta.select();
+    const focused = document.activeElement;
+    (document.fullscreenElement || document.body).appendChild(ta); ta.select();
     let ok = false; try { ok = document.execCommand('copy'); } catch(e){}
-    ta.remove(); return ok;
+    ta.remove();
+    if (document.activeElement === document.body) focused?.focus({preventScroll:true});
+    return ok;
   };
   if (navigator.clipboard && navigator.clipboard.writeText)
     return navigator.clipboard.writeText(t).then(() => true, () => legacy());
@@ -282,9 +485,9 @@ function setSideText(pt, pg, raw){
 }
 // 当前视图的「实际数据 key」：分类 tab 下是子分类 catKey，别的 tab 就是 tab 本身
 // （在所有用到 viewKey() 的函数之前定义一次，函数体里引用的是同一个函数）
-function viewKey(){ return (tab === 'hot') ? catKey : tab; }
+function viewKey(){ if (tab === 'hot') return catKey; if (tab === 'clips') return clipKey; return tab; }
 
-function pool(){ const b = BATCHES[viewKey()][ST[tab].batch]; return b ? b.items : []; }
+function pool(){ const b = (BATCHES[viewKey()] || [])[ST[tab].batch]; return b ? b.items : []; }
 const SEARCH_TEXT = new WeakMap();
 function searchText(d){
   let cached = SEARCH_TEXT.get(d);
@@ -317,16 +520,18 @@ function durationMatches(d, range){
   if (range === 'long') return ms >= 300000 && ms < 900000;
   return range === 'longest' && ms >= 900000;
 }
-let searchHitsCache = null;  // One query/range/view cache; removals replace the DATA array.
+let searchHitsCache = null;
 function hitAll(q){
-  const lq = (q||'').trim().toLowerCase(), duration = ST[tab].duration || 'all';
+  const state = ST[tab], duration = state.duration || 'all';
+  const filters = LibrarySearch.settings(state), query = LibrarySearch.parse(q);
   const key = viewKey(), base = DATA[key] || [];
-  if (!lq && duration === 'all') { searchHitsCache = null; return base; }
-  if (searchHitsCache && searchHitsCache.key === key && searchHitsCache.base === base
-      && searchHitsCache.q === lq && searchHitsCache.duration === duration) return searchHitsCache.hits;
-  const hits = base.filter(d => durationMatches(d, duration)
-    && (!lq || searchText(d).some(text => text.includes(lq))));
-  searchHitsCache = {key, base, q:lq, duration, hits};
+  if (!query.key && duration === 'all' && !LibrarySearch.active(filters)) return base;
+  const watched = filters.watched ? watchedIds : null;
+  const cached = searchHitsCache;
+  if (cached && cached.key === key && cached.base === base && cached.q === query.key
+      && cached.duration === duration && cached.filters === filters && cached.watched === watched) return cached.hits;
+  const hits = LibrarySearch.matchRows(base, query, filters, watched, d => durationMatches(d, duration), searchText);
+  searchHitsCache = {key, base, q:query.key, duration, filters, watched, hits};
   return hits;
 }
 function visible(matches){
@@ -345,18 +550,7 @@ function clearSearch(){
   focusFirst();
   invalidateFilterPlayback();
 }
-function hi(s, q){  // 命中词包进 <mark>（纯字符串查找，与 hitAll 大小写不敏感一致；零正则、零转义风险）
-  const t = (q||'').trim();
-  const src = (s||'');
-  if (!t) return esc(src);
-  const low = src.toLowerCase(), lt = t.toLowerCase();
-  let out = '', i = 0, idx;
-  while ((idx = low.indexOf(lt, i)) !== -1) {
-    out += esc(src.slice(i, idx)) + '<mark>' + esc(src.slice(idx, idx + t.length)) + '</mark>';
-    i = idx + t.length;
-  }
-  return out + esc(src.slice(i));
-}
+function hi(s, q){ return LibrarySearch.highlight(s, q, esc); }
 // ---------------- 页内播放层（2026-10-10）----------------
 // 点封面 / 标题 / 按 O：不再跳抖音，直接在本地页里用**官方开放平台播放器**播
 // （open.douyin.com/player/video?vid=<id>，实测无 X-Frame-Options、可 iframe 嵌入）。
@@ -369,24 +563,76 @@ function fmtDur(sec){ const s = Math.max(0, Math.round(sec || 0));
 function openDouyin(id){ const d = itemOf(id); if (d) window.open(d.url, '_blank', 'noopener'); }
 let playId = null;
 const playBox = document.getElementById('play');
+// 贯通视图的播放池 = 当前视图全部批次按展示顺序拼起来（页面上就是这一条长河）。
+// 按「批次 items 数组的身份」缓存：移出 / 重建会换掉数组，缓存自然失效（BR-0007）。
+let feedListCache = null;
+function feedList(){
+  const bs = BATCHES[viewKey()] || [];
+  const c = feedListCache;
+  if (c && c.key === viewKey() && c.refs.length === bs.length && c.refs.every((r, i) => r === bs[i].items)) return c.list;
+  const list = bs.flatMap(b => b.items);
+  feedListCache = {key: viewKey(), refs: bs.map(b => b.items), list};
+  return list;
+}
+function feedBatchOf(id){
+  const bs = BATCHES[viewKey()] || [];
+  for (let i = 0; i < bs.length; i++) if (bs[i].items.some(d => d.aweme_id === id)) return i;
+  return ST[tab].batch;
+}
+var organizeQueue = null;
+function openLibraryQueue(id, rows, title){
+  const origin = ST[tab];
+  const before = {focus:origin.focus,seen:roamSeen,hist:roamHist,next:roamNext,round:roamRound,played:roamPlayed};
+  organizeQueue = {rows, title};
+  roamSeen = new Set(); roamHist = []; roamNext = null; roamRound = 1; roamPlayed = 0;
+  document.addEventListener('bridge:playclose', () => {
+    organizeQueue = null;
+    origin.focus = before.focus;
+    roamSeen = before.seen; roamHist = before.hist; roamNext = before.next;
+    roamRound = before.round; roamPlayed = before.played;
+  }, {once:true});
+  openPlay(id, true);
+}
 function playList(){
+  if (organizeQueue && !authorMode) return organizeQueue.rows;
   if (authorMode) return authorMode.list;        // 作者模式：池子 = 这个人的全部库内作品
+  if (stackActive()) return stackList(ST[tab].sort);   // 全局快排：播放顺序 = 快排顺序（跨季度自然续走）
+  if (feedActive()) return feedList();            // 贯通视图：播放顺序 = 页面从上到下的顺序
   return searching() ? hitAll(ST[tab].q) : pool();  // Playback spans every result page.
 }
-function searching(){ return !!ST[tab].q.trim() || (ST[tab].duration || 'all') !== 'all'; }
+function searching(){
+  const state = ST[tab];
+  return !!state.q.trim() || (state.duration || 'all') !== 'all'
+    || (!!state.advancedSearch && LibrarySearch.active(state.advancedSearch));
+}
 function invalidateFilterPlayback(){
   roamNext = null;
   // Preserve the current video and this item's album/live resources.
   clearPreload(true);
   if (playId) ensurePreload(playId);
 }
+function refreshSearchFilters(){
+  cancelSearchRender();
+  ST[tab].spage = 0;
+  focusFirst(); closePos(); render();
+  invalidateFilterPlayback();
+  if (searching()) window.scrollTo({top:0});
+}
 function setDuration(range){
   if (!Object.prototype.hasOwnProperty.call(DURATION_RANGES, range) || ST[tab].duration === range) return;
-  cancelSearchRender();
-  ST[tab].duration = range; ST[tab].spage = 0;
-  focusFirst(); closePos(); document.getElementById('durationMenu').open = false; render();
-  invalidateFilterPlayback();
-  window.scrollTo({top:0});
+  const menu = document.getElementById('durationMenu');
+  if (menu.contains(document.activeElement) || document.activeElement?.id === 'durationClear')
+    menu.querySelector('summary').focus({preventScroll:true});
+  menu.open = false;
+  ST[tab].duration = range;
+  refreshSearchFilters();
+}
+function setAdvancedSearch(patch, resetDuration){
+  const state = ST[tab], previous = LibrarySearch.settings(state);
+  if (resetDuration) state.duration = 'all';
+  else if (Object.keys(patch).every(key => patch[key] === previous[key])) return;
+  state.advancedSearch = {...previous, ...patch};
+  refreshSearchFilters();
 }
 function playable(d){ return d && !badIds.has(d.aweme_id) && !isSoftBad(d.aweme_id); }    // 已标记放不出来的，一律跳过
 
@@ -491,22 +737,428 @@ function updateFollowing(){
   if (playId) paintFollowButton(itemOf(playId));
 }
 function toggleFollowing(uid){
-  if (!uid) return;
-  // Re-read before mutation so another window's newer changes are retained.
+  if (!uid || !personalEditAllowed()) return;
   const next = readFollowing();
-  if (next.has(uid)) next.delete(uid); else next.add(uid);
-  try { localStorage.setItem(FOLLOW_KEY, JSON.stringify([...next])); }
+  const add = !next.has(uid);
+  if (add) next.add(uid); else next.delete(uid);
+  try {
+    if (personalAccount) changePersonalField('following', value => {
+      const ids = Array.isArray(value) ? value.filter(id => id !== uid) : [];
+      return add ? [...ids, uid] : ids;
+    });
+    else localStorage.setItem(FOLLOW_KEY, JSON.stringify([...next]));
+  }
   catch(e){ toast('关注未保存，请检查本地存储权限。'); return; }
   following = next; updateFollowing();
 }
 window.addEventListener('storage', e => {
   const physicalKey = (window.BRIDGE_ACCOUNT && window.BRIDGE_ACCOUNT.id !== 'legacy') ? 'bridge.account.' + window.BRIDGE_ACCOUNT.id + '.' + FOLLOW_KEY : FOLLOW_KEY;
-  if (e.key !== physicalKey && e.key !== null) return;
+  if (personalAccount || (e.key !== physicalKey && e.key !== null)) return;
   following = readFollowing(); updateFollowing();
 });
+// 用户自建数据仍按作品 ID 与资料库连接，失效作品保留占位。
+const RECENT_KEY = 'bridge.recent';
+const CLIPS_KEY = 'bridge.clips';
+function recentKey(){ return acctPref() + RECENT_KEY; }
+function clipsKey(){ return acctPref() + CLIPS_KEY; }
+function historyDay(t){
+  const d = new Date(t * 1000);
+  if (!(t > 0) || !Number.isFinite(+d)) return '时间未知';
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+}
+function normalizeHistory(raw){
+  const days = new Map();
+  const out = [];
+  const entries = Array.isArray(raw) ? raw.filter(e => e && typeof e.id === 'string' && e.id) : [];
+  entries.sort((a, b) => (Number(b.t) || 0) - (Number(a.t) || 0));
+  for (const e of entries){
+    const t = Number(e.t) || 0, day = historyDay(t);
+    if (!days.has(day)) days.set(day, new Set());
+    const seen = days.get(day);
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    out.push({id: e.id, t});
+  }
+  return out;
+}
+function readRecent(){
+  if (personalAccount) return normalizeHistory(personalData.history);
+  try { return normalizeHistory(JSON.parse(localStorage.getItem(recentKey()) || '[]')); }
+  catch(e){ return []; }
+}
+function editHistory(update){
+  if (personalAccount) changePersonalField('history', value => update(Array.isArray(value) ? value : []));
+  else {
+    try { localStorage.setItem(recentKey(), JSON.stringify(update(readRecent()))); }
+    catch(e){ toast('观看历史未保存，请检查本地存储。'); return; }
+  }
+  updateRecent();
+}
+let recent = readRecent();
+let watchedIds = new Set(recent.map(entry => entry.id));
+let recentDays = new Map();
+let recentDay;
+function recordRecent(id){
+  if (!id) return;
+  const entry = {id: String(id), t: Math.floor(Date.now() / 1000)};
+  const day = historyDay(entry.t);
+  editHistory(list => {
+    if (list.some(e => e.id === entry.id && historyDay(e.t) === day && e.t > entry.t)) return list;
+    return [entry, ...list.filter(e => e.id !== entry.id || historyDay(e.t) !== day)];
+  });
+}
+function normalizeClips(raw){
+  const seen = new Set(), items = [];
+  for (const it of (raw && Array.isArray(raw.items) ? raw.items : [])){
+    if (!it || typeof it.vid !== 'string' || !it.vid || seen.has(it.vid)) continue;
+    seen.add(it.vid);
+    items.push({vid: it.vid, folderId: CLIP_ID, addedAt: Number(it.addedAt) || 0});
+  }
+  return {version: 2, folders: [clipFolder()], items};
+}
+function readClips(){
+  if (personalAccount) return normalizeClips(personalData.clips);
+  try { return normalizeClips(JSON.parse(localStorage.getItem(clipsKey()) || 'null')); }
+  catch(e){ return normalizeClips(null); }
+}
+function saveClips(value = clips){
+  try { localStorage.setItem(clipsKey(), JSON.stringify(value)); return true; }
+  catch(e){ toast('收藏夹未保存，请检查本地存储。'); return false; }
+}
+function editClips(vid, entry){
+  const update = value => {
+    const next = normalizeClips(value);
+    next.items = next.items.filter(it => it.vid !== vid);
+    if (entry) next.items.unshift(entry);
+    return next;
+  };
+  if (personalAccount) changePersonalField('clips', update);
+  else if (!saveClips(update(readClips()))) return false;
+  rebuildClips(); paintCounts(); paintClipState();
+  if (tab === 'clips') render();
+  return true;
+}
+let clips = readClips();
+const clipKey = CLIP_ID;         // 只有一个夹子，固定指向「一条收藏夹」
+let CLIP_FOLDERS = [];          // rebuildClips 后当前夹子清单（按 order 排好）
+function clipsFolderList(){
+  return clips.folders.slice().sort((a, b) => (a.order - b.order) || (a.createdAt - b.createdAt));
+}
+function clipsInFolder(fid){ return clips.items.filter(it => it.folderId === fid); }
+function clipHas(vid, fid){ return clips.items.some(it => it.vid === vid && it.folderId === fid); }
+function removeClipItem(vid, fid){
+  if (clipHas(vid, fid) && personalEditAllowed()) editClips(vid, null);
+}
+function removeRecentEntry(id){
+  if (!personalEditAllowed()) return;
+  const day = recentDay;
+  editHistory(list => list.filter(e => e.id !== id || historyDay(e.t) !== day));
+}
+// 一条收藏夹：点一下加入、再点一下移出，不做任何「挑格子」的选择
+function inOneClip(vid){ return clipHas(vid, CLIP_ID); }
+function clipToggle(vid){
+  if (!vid || !resolveRow(vid)) return false;
+  const had = inOneClip(vid);
+  if (!personalEditAllowed() || !editClips(vid, had ? null : {
+    vid, folderId: CLIP_ID, addedAt: Math.floor(Date.now() / 1000)
+  })) return had;
+  if (!personalAccount) toast(had ? '已从' + CLIP_NAME + '移出' : '已加入' + CLIP_NAME, {ms: 1600});
+  return !had;
+}
+// 播放器里的收藏按钮跟着当前这条变：已收藏 = 实心 + 按下态
+function paintClipState(){
+  const btn = document.getElementById('plfavorite');
+  const wide = document.getElementById('plclips');
+  const on = !!playId && inOneClip(playId);
+  if (btn){
+    btn.setAttribute('aria-pressed', String(on));
+    btn.title = on ? '从' + CLIP_NAME + '移出' : '加入' + CLIP_NAME;
+    btn.setAttribute('aria-label', btn.title);
+    btn.classList.toggle('on', on);
+  }
+  if (wide) wide.textContent = on ? '从' + CLIP_NAME + '移出' : '加入' + CLIP_NAME;
+}
+// ── 收藏夹 tab 的 UI：总览列夹子（新建/重命名/删除/排序），点进夹子看网格。全部走 #grid 事件委托，热换不重绑。
+// 只有一个夹子：切到「一条收藏夹」就是全部内容，没有「进夹子/回总览」这一步
+function enterClipFolder(){
+  if (tab !== 'clips') setTab('clips', false);
+  else render();
+}
+function clipFolderDead(fid){ return (DATA[fid] || []).filter(r => r.dead).length; }
+function paintClipFolderHead(f){
+  const wrap = document.getElementById('wrap');
+  let head = document.getElementById('clipHead');
+  if (tab !== 'clips' || !f){
+    if (head && head.parentNode === wrap) head.remove();
+    return;
+  }
+  if (!head){
+    head = document.createElement('div');
+    head.id = 'clipHead';
+    head.className = 'clip-head';
+    wrap.insertBefore(head, wrap.firstChild);
+  }
+  const n = clipsInFolder(f.id).length, dead = clipFolderDead(f.id);
+  head.innerHTML = '<b class="clip-name">' + esc(f.name) + '</b>' +
+    '<span class="clip-meta">' + n + ' 条' + (dead ? ' · <i>' + dead + ' 条失效</i>' : '') + '</span>';
+}
+// id → 库内行；解析不到 = 失效（被回收 / 库已删），保留占位不静默清理
+function resolveRow(id){
+  return (IDX.fav && IDX.fav[id]) || (IDX.like && IDX.like[id]) || (IDX.bin && IDX.bin[id]) || ANYIDX[id] || null;
+}
+function deadRow(id){
+  return {aweme_id: id, dead: true, desc: '', author: '', author_uid: '', dur: 0, digg: null, publish: '', q: ''};
+}
+function quarterOfTs(t){
+  const d = new Date((Number(t) || 0) * 1000);
+  if (!(Number(t) > 0) || isNaN(d.getTime())) return '';
+  return String(d.getFullYear()) + 'Q' + (Math.floor(d.getMonth() / 3) + 1);
+}
+// 按季分组切批（同 follow）：新季在上、未知垫底、每 600 条一片
+function quarterBatches(rows){
+  const groups = new Map();
+  for (const d of rows){
+    const q = d.q || d.win || '时间未知';
+    if (!groups.has(q)) groups.set(q, []);
+    groups.get(q).push(d);
+  }
+  const out = [];
+  const quarters = [...groups.keys()].sort((a, b) =>
+    (a === '时间未知') - (b === '时间未知') || String(b).localeCompare(String(a)));
+  for (const q of quarters){
+    const items = groups.get(q);
+    const parts = Math.ceil(items.length / 600);
+    for (let i = 0; i < parts; i++){
+      const chunk = items.slice(i * 600, (i + 1) * 600);
+      out.push({name: q, q, part: i + 1, parts, count: chunk.length, items: chunk});
+    }
+  }
+  return out;
+}
+// 热换/重建后把 focus/batch 按 id 锚点重定位（BR-0007/BR-0042：不用下标当键）
+function reanchorState(state, batches, idxOf, oldBatches){
+  const oldIds = (oldBatches || []).flatMap(b => b.items.map(d => d.aweme_id));
+  let focus = idxOf[state.focus] ? state.focus : null;
+  const oldPos = oldIds.indexOf(state.focus);
+  if (!focus && oldPos >= 0)
+    focus = oldIds.slice(oldPos + 1).find(id => idxOf[id]) || oldIds.slice(0, oldPos).reverse().find(id => idxOf[id]);
+  if (!focus) focus = batches[0] && batches[0].items[0] ? batches[0].items[0].aweme_id : null;
+  state.focus = focus;
+  const bi = batches.findIndex(b => b.items.some(d => d.aweme_id === focus));
+  state.batch = bi < 0 ? 0 : bi;
+}
+function rebuildRecent(){
+  recent = readRecent();
+  const ids = new Set(recent.map(entry => entry.id));
+  if (ids.size !== watchedIds.size || [...ids].some(id => !watchedIds.has(id))) watchedIds = ids;
+  recentDays = new Map();
+  for (const e of recent){
+    const day = historyDay(e.t);
+    if (!recentDays.has(day)) recentDays.set(day, []);
+    recentDays.get(day).push(e);
+  }
+  if (!recentDays.has(recentDay)) recentDay = recentDays.keys().next().value;
+  const old = BATCHES.recent || [];
+  const rows = (recentDays.get(recentDay) || []).map(e => resolveRow(e.id) || deadRow(e.id));
+  DATA.recent = rows;
+  IDX.recent = Object.fromEntries(rows.map(r => [r.aweme_id, r]));
+  BATCHES.recent = rows.length ? [{name: recentDay, q: recentDay, part: 1, parts: 1, count: rows.length, items: rows}] : [];
+  BATCH_META.recent = BATCHES.recent.map(b => ({...b, ids: b.items.map(d => d.aweme_id)}));
+  delete ROAMB.recent;
+  reanchorState(ST.recent, BATCHES.recent, IDX.recent, old);
+}
+function rebuildClips(){
+  clips = readClips();
+  const folders = clipsFolderList();
+  CLIP_FOLDERS = folders;
+  const seen = new Set();
+  DATA.clips = [];
+  for (const f of folders){
+    const old = BATCHES[f.id] || [];
+    const rows = clipsInFolder(f.id).map(it => {
+      const row = resolveRow(it.vid);
+      if (row) return row;
+      const d = deadRow(it.vid);
+      d.q = quarterOfTs(it.addedAt) || '时间未知';
+      return d;
+    });
+    DATA[f.id] = rows; IDX[f.id] = {};
+    for (const r of rows){ IDX[f.id][r.aweme_id] = r; }
+    BATCHES[f.id] = quarterBatches(rows);
+    BATCH_META[f.id] = BATCHES[f.id].map(b => ({...b, ids: b.items.map(d => d.aweme_id)}));
+    delete ROAMB[f.id];
+    const st = ST[f.id] || (ST[f.id] = {batch: 0, focus: null, q: '', duration: 'all', spage: 0, sy: 0, sort: null});
+    reanchorState(st, BATCHES[f.id], IDX[f.id], old);
+    for (const r of rows)
+      if (!r.dead && !seen.has(r.aweme_id)){ seen.add(r.aweme_id); DATA.clips.push(r); }
+  }
+  // 已删夹子的运行期键清掉，避免 applyPayload 第七步误碰
+  for (const k of Object.keys(ST)) if (k.slice(0, 2) === 'f_' && !folders.some(f => f.id === k)) delete ST[k];
+  for (const k of Object.keys(DATA)) if (k.slice(0, 2) === 'f_' && !folders.some(f => f.id === k)){
+    delete DATA[k]; delete IDX[k]; delete BATCHES[k]; delete BATCH_META[k]; delete ROAMB[k];
+  }
+  BATCHES.clips = []; BATCH_META.clips = [];
+  ST.clips = ST[CLIP_ID] || ST.clips;
+}
+function readLegacyPersonal(){
+  const prefix = acctPref(personalAccount.id);
+  // Storage 的命名属性直接读取原始键，避开旧账号脚本对 getItem 的自动加前缀。
+  const read = (key, valid) => {
+    const raw = localStorage[key];
+    if (raw == null) return undefined;
+    const invalid = () => new Error('旧个人数据格式异常（' + key + '），原记录已保留。');
+    let value;
+    try { value = key.endsWith('bridge.theme') ? raw : JSON.parse(raw); }
+    catch (error) { throw invalid(); }
+    if (!valid(value)) throw invalid();
+    return value;
+  };
+  const scoped = (key, valid) => (prefix ? [prefix + prefix + key, prefix + key] : [key])
+    .map(k => read(k, valid)).filter(value => value !== undefined);
+  const history = scoped(RECENT_KEY, value => Array.isArray(value)
+    && value.every(e => personalObject(e) && typeof e.id === 'string' && e.id));
+  const clipLists = scoped(CLIPS_KEY, value => personalObject(value) && Array.isArray(value.items)
+    && value.items.every(e => personalObject(e) && typeof e.vid === 'string' && e.vid));
+  const data = {};
+  if (history.length) data.history = normalizeHistory(history.flat());
+  if (clipLists.length) data.clips = normalizeClips({items: clipLists.flatMap(value => value.items)});
+  const followed = read(prefix + FOLLOW_KEY, value => Array.isArray(value) && value.every(uid => typeof uid === 'string'));
+  if (followed !== undefined) data.following = followed;
+  const settings = {};
+  for (const [key, field] of Object.entries(personalSettings)){
+    // 旧版的共享外观偏好只交给沿用无前缀存储的 legacy 页。
+    if (prefix && ['theme', 'columns', 'settingsWide'].includes(field)) continue;
+    const value = read(prefix + key, v => {
+      if (field === 'theme') return ['light', 'dark', 'auto'].includes(v);
+      if (field === 'rotation' || field === 'volume') return personalObject(v);
+      return typeof v === 'number' || typeof v === 'boolean';
+    });
+    if (value !== undefined) settings[field] = value;
+  }
+  if (Object.keys(settings).length) data.settings = settings;
+  return data;
+}
+async function loadPersonal(){
+  if (!personalAccount || personalLoading) return false;
+  personalLoading = true;
+  personalReady = false;
+  personalError = '';
+  paintPersonalStatus();
+  try {
+    const result = await personalRequest('load');
+    if (!personalOwner()) throw new Error('页面账号已变化，请重新进入资料库。');
+    if (!Object.hasOwn(result, 'revision') || (result.data !== null && !personalObject(result.data)))
+      throw new Error('账号服务返回的个人数据格式异常。');
+    const migrated = result.data === null && personalCanMigrate ? readLegacyPersonal() : {};
+    if (result.data !== null) personalCanMigrate = false;
+    const base = result.data || migrated;
+    personalData = personalPending.reduce((data, change) => change(data), base);
+    personalRevision = result.revision;
+    personalNeedsMigration = Object.keys(migrated).length > 0;
+    personalConflict = false;
+    personalSaveFailed = false;
+    personalReady = true;
+    applyPersonalData();
+    return true;
+  } catch (error) {
+    personalReady = false;
+    personalFailure('个人数据未载入', error);
+    return false;
+  } finally {
+    personalLoading = false;
+    paintPersonalStatus();
+  }
+}
+function applyPersonalData(){
+  const anchor = captureAnchor();
+  const previousWatched = watchedIds;
+  following = readFollowing();
+  rebuildFollowing();
+  rebuildRecent();
+  rebuildClips();
+  applyTheme(readTheme(), false);
+  setCols(readCols(), false);
+  setWide(readPersonalSetting(EXPAND_KEY) === '1', false);
+  ({v: volLevel, m: volMuted} = loadVol());
+  applyVolume();
+  rotKeep = readRotKeep();
+  if (playId) {
+    if (!rotMap.has(playId)) playRot = rotKeepFor(playId);
+    applyRot();
+    paintRotKeep();
+    paintFollowButton(itemOf(playId));
+  }
+  paintClipState();
+  paintCounts();
+  document.dispatchEvent(new Event('bridge:personal-loaded'));
+  render();
+  if (previousWatched !== watchedIds && LibrarySearch.settings(ST[tab]).watched) invalidateFilterPlayback();
+  restoreAnchor(anchor);
+}
+function paintRecentControls(){
+  const toolbar = document.getElementById('recentControls');
+  toolbar.hidden = tab !== 'recent';
+  if (toolbar.hidden) return;
+  const select = document.getElementById('recentDate');
+  const days = [...recentDays.keys()];
+  if (JSON.stringify(days) !== select.dataset.days){
+    select.dataset.days = JSON.stringify(days);
+    select.replaceChildren(...days.map(day => new Option(day, day)));
+  }
+  select.value = recentDay || '';
+  select.disabled = !days.length;
+  document.getElementById('recentClear').disabled = !recent.length;
+}
+function initRecentControls(){
+  const toolbar = document.createElement('div');
+  toolbar.id = 'recentControls'; toolbar.hidden = true;
+  toolbar.innerHTML = '<label>观看日期 <select id="recentDate"></select></label><button type="button" id="recentClear" class="ghost">清空历史</button>';
+  document.getElementById('wrap').prepend(toolbar);
+  document.getElementById('recentDate').onchange = e => {
+    recentDay = e.target.value;
+    ST.recent.focus = null;
+    ST.recent.spage = 0;
+    ST.recent.sy = 0;
+    updateRecent();
+    window.scrollTo({top: 0});
+  };
+  document.getElementById('recentClear').onclick = () => {
+    if (!recent.length || !personalEditAllowed()) return;
+    ask3('清空观看历史？', '将删除本账号所有日期的观看记录。', '清空历史', () => {
+      if (personalEditAllowed()) editHistory(() => []);
+    });
+  };
+}
+function updateRecent(){
+  const previous = watchedIds;
+  rebuildRecent();
+  paintCounts();
+  const watchFilterChanged = previous !== watchedIds && !!LibrarySearch.settings(ST[tab]).watched;
+  if (tab === 'recent' || watchFilterChanged) render();
+  if (watchFilterChanged) invalidateFilterPlayback();
+}
+function updateClips(){
+  rebuildClips();
+  paintCounts();
+  if (tab === 'clips') render();
+}
+// 跨窗口同步：监听只绑一次（页面加载时），新建/更新 UI 全部走事件委托，热换不重绑
+window.addEventListener('storage', e => {
+  if (personalAccount) return;
+  if (e.key === recentKey() || e.key === null) updateRecent();
+  if (e.key === clipsKey() || e.key === null) { updateClips(); paintClipState(); }
+});
+// 收藏夹统一成「一条收藏夹」：没有挑格子的弹层，卡片右键 / 播放器按钮都是直接切换。
+let clipPickEl = null;   // 只留清理钩子（历史遗留弹层会在这里被摘掉）
+function closeClipPicker(){
+  if (!clipPickEl) return;
+  clipPickEl.remove();
+  clipPickEl = null;
+}
 function paintAuthorRow(d){
   paintFollowButton(d);
-  document.getElementById('plexc').hidden = (tab !== 'hot') || !!authorMode;
+  paintClipState();          // 收藏按钮跟着这一条走（换条/重开都要对）
+  document.getElementById('plexc').hidden = (tab !== 'hot') || !!authorMode || !!organizeQueue;
   const el = document.getElementById('plmeta'); if (!el) return;
   el.setAttribute('aria-expanded', String(!!authorMode));
   if (authorMode){
@@ -628,7 +1280,13 @@ function lastIdOf(b){
 }
 function nextIdOf(id){        // Full filtered playback pool; batch fallback lives in nextForPlay.
   const list = playList();
-  const i = list.findIndex(d => d.aweme_id === id);
+  let i = list.findIndex(d => d.aweme_id === id);
+  // 正在播的那条已经不在池子里（作者被取关 / 库里没了）：从当前锚点（焦点卡）往后接，
+  // 不要退回池子开头 —— 贯通视图下那等于把顺序倒回去。
+  if (i < 0 && ST[tab].focus){
+    const f = list.findIndex(d => d.aweme_id === ST[tab].focus);
+    if (f >= 0) i = f - 1;    // 锚点本身算「下一条」，所以从它前面一位起扫
+  }
   // If the still-playing item was filtered out, start the new result pool on advance.
   for (let k = i + 1; k < list.length; k++) if (playable(list[k])) return list[k].aweme_id;
   return null;
@@ -639,9 +1297,11 @@ function nextIdOf(id){        // Full filtered playback pool; batch fallback liv
 function nextForPlay(id){
   if (playMode === 'roam') return roamNextFor(id);   // 漫游：随机下一条（已抽好并预载的就是它）
   const nx = nextIdOf(id);
-  if (nx) return {id: nx, batch: ST[tab].batch};
-  if (authorMode) return null;       // 作者池天生跨批：走完就是走完，不许接「下一批」
+  if (nx) return {id: nx, batch: feedActive() ? feedBatchOf(nx) : ST[tab].batch};
+  if (authorMode || organizeQueue) return null;       // 独立队列：走完就是走完，不许接「下一批」
   if (searching()) return null;                      // 搜索是在筛东西，不替你跨批
+  // 贯通视图：池子已经是全部批次，播到最后就是播完，不能再「接下一批」绕回开头
+  if (feedActive()) return null;
   for (let b = ST[tab].batch + 1; b < BATCHES[viewKey()].length; b++){
     const fid = firstIdOf(b);
     if (fid) return {id: fid, batch: b, crossed: true};
@@ -652,10 +1312,13 @@ function prevForPlay(id){
   if (playMode === 'roam') return roamPrevFor(id);   // 漫游：回到刚才那条，不是又随机一条
   const list = playList();
   const i = list.findIndex(d => d.aweme_id === id);
-  for (let k = i - 1; k >= 0; k--) if (playable(list[k])) return {id: list[k].aweme_id, batch: ST[tab].batch};
+  for (let k = i - 1; k >= 0; k--) if (playable(list[k])){
+    return {id: list[k].aweme_id, batch: feedActive() ? feedBatchOf(list[k].aweme_id) : ST[tab].batch};
+  }
   if (i < 0) return null;
-  if (authorMode) return null;       // 作者池天生跨批：不往上一批退
+  if (authorMode || organizeQueue) return null;       // 独立队列：不往上一批退
   if (searching()) return null;
+  if (feedActive()) return null;     // 贯通视图：池子已含全部批次，没有「上一批」可退
   for (let b = ST[tab].batch - 1; b >= 0; b--){
     const lid = lastIdOf(b);
     if (lid) return {id: lid, batch: b, crossed: true};
@@ -667,7 +1330,15 @@ function gotoPlay(t){
   // 网格 / 批次条 / “第 N/M 批”跟着走 —— 但**搜索态下不切批**：setBatch() 会把搜索词清掉
   // （它本来是给批导航用的），漫游会在命中集里跨批乱跳，一切批搜索就没了（实测：q 变空、池子从 200 条涨回 26232 条）。
   // 作者模式：池子横跨好几个季度，跟着切批会把网格甩走 —— 原地不动（ADR 0001 决策 5）
-  if (!authorMode && t.batch !== ST[tab].batch && !searching()) setBatch(t.batch);
+  // 贯通视图：滚到那条所在的批（不打断播放层），位置胶囊同步。
+  if (!authorMode && !organizeQueue && t.batch !== ST[tab].batch && !searching()){
+    if (feedActive()){
+      feedGoTo(t.batch, false);
+      const sec = feedSecs.get(t.batch);
+      const card = sec && sec.querySelector('[data-id="' + t.id + '"]');
+      if (card) card.scrollIntoView({block:'center'});
+    } else setBatch(t.batch);
+  }
   openPlay(t.id);
 }
 // ---------------- 漫游：随机顺序看（2026-10-14）----------------
@@ -684,6 +1355,7 @@ let roamHist = [];            // 走过的路径：← 回到刚刚那条，而�
 let roamRound = 1;            // 第几轮（一轮 = 池子里每条都抽过一次）
 let roamPlayed = 0;           // 本次漫游播了几条（只做显示）
 function roamPool(){
+  if (organizeQueue && !authorMode) return organizeQueue.rows;
   if (authorMode) return authorMode.list;        // 漫游也只在 TA 的作品里抽
   return searching() ? playList() : (DATA[viewKey()] || []);
 }
@@ -803,7 +1475,7 @@ function _plog(ev, extra) {
 // 同时把同一份内容打一条 diag 进 play_log.jsonl（事后可查）。
 let diagEl = null, diagTimer = null;
 function diagText(){
-  const v = document.querySelector('#play video');
+  const v = screenBox().querySelector('video.vp:not(.vplive)');
   const st = document.querySelector('.stat') || document.getElementById('stat');
   const out = [];
   out.push('playId=' + (playId || '-') + '  playToken=' + playToken + '  mode=' + playMode
@@ -834,7 +1506,7 @@ function toggleDiag(){
     + 'max-width:92vw;max-height:42vh;overflow:auto;border-radius:8px;background:rgba(8,7,15,.93);'
     + 'color:rgba(255,255,255,.92);font:12px/1.55 ui-monospace,Consolas,monospace;border:1px solid rgba(255,255,255,.05);'
     + 'white-space:pre-wrap;word-break:break-all;pointer-events:none';
-  document.body.appendChild(diagEl);
+  (playBox.classList.contains('on') ? playerViewport : document.body).append(diagEl);
   const tick = () => { if (diagEl) diagEl.textContent = diagText(); };
   tick();
   diagTimer = setInterval(tick, 500);
@@ -884,10 +1556,10 @@ function markBad(id){
   if (preBwd && preBwd.id === id) { dropSlot(preBwd); preBwd = null; }
 }
 let statBase = '';            // 状态行前半段（直链 / 清晰度），后半段是预载情况
-let preFwd = null;            // 下一条预热槽 {id, meta, els[]}（图集/实况全张+实况mp4+配乐 全灌）
-let preBwd = null;            // 上一条预热槽（同 preFwd）
-let preSelf = null;           // 当前条自身：图集/实况时把**当前条的全部张+实况+配乐**灌进缓存，翻「张」不卡
-let preBox = null;            // 预载容器（三个槽的 <video>/<img>/<audio> 都挂这儿，离屏不占版面）
+let preFwd = null;
+let preBwd = null;
+let preSelf = null;           // 当前图集只预载附近的静图
+let preBox = null;            // 离屏预载容器
 
 function setStatus(t){
   const el = document.getElementById('plstat'); if (el) el.textContent = t || '';
@@ -938,7 +1610,7 @@ function setPh(on){
   const p = document.getElementById('ph');
   if (p) p.style.display = on ? '' : 'none';
 }
-function screenBox(){ return document.querySelector('#play .screen'); }
+function screenBox(){ return playBox.querySelector('.player-media') || playBox.querySelector('.screen'); }
 // ---------------- 画面留在正中，两侧空当做"软"（2026-10-25 第二次）----------------
 // 经过：
 //   ① 原来是 整格居中 + contain：竖版两边各一大片**实心** #08070f，像画框边（用户第一次说「白边」）。
@@ -953,6 +1625,7 @@ function screenBox(){ return document.querySelector('#play .screen'); }
 function stillBox(){
   const scr = screenBox(); if (!scr) return;
   scr.querySelectorAll('video,img').forEach(el => {
+    if (el.closest('.gallery-spread')) return;
     el.style.width = ''; el.style.maxWidth = ''; el.style.height = '';
   });
   applyRot();                           // 清理内联尺寸后按当前角度重新适配
@@ -963,7 +1636,7 @@ function avgColorOf(){
 }
 function paintBackdrop(){
   const scr = screenBox(); if (!scr) return;
-  const v = scr.querySelector('video');
+  const v = scr.querySelector('video.vp:not(.vplive)');
   if (!v || !v.videoWidth) return;             // 图集 / 兜底播放器：保持原底色
   const id = v.dataset.aid || '';
   if (scr.dataset.key === id) return;          // 这条已经染过色了
@@ -991,7 +1664,7 @@ window.addEventListener('resize', () => { const c = screenBox(); if (c) c.datase
 function clearScreen(){
   screenBox().querySelectorAll('iframe,video,img,audio').forEach(el => {
     if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
-      for (const ev of ['ended','playing','loadeddata','error','waiting','stalled','play','pause','timeupdate'])
+      for (const ev of ['ended','playing','loadeddata','error','waiting','stalled','play','pause','timeupdate','durationchange'])
         el['on' + ev] = null;
       try { el.pause(); el.removeAttribute('src'); el.load(); } catch (e) {}
     }
@@ -1060,7 +1733,14 @@ function showVideo(j, id){
   // 已经等于 id，这里不会再设 src，于是 loadeddata / error 早在 handler 挂上之前就
   // 发生完了：元素要么永远不显示（readyState=0 被藏起来），要么已经报错却没人知道，
   // 画面就这么停住不动。漫游随机跳到老视频时最容易撞上。
-  v.onended = onEnded;                     // 赋值而不是 addEventListener：元素会被复用，免得越挂越多
+  const videoToken = playToken;
+  const isCurrentVideo = () => videoToken === playToken && playId === id
+    && screenBox().querySelector('video.vp:not(.vplive)') === v;
+  v.onended = () => {
+    if (!isCurrentVideo()) return;
+    saveWatchProgress(true, true);
+    onEnded();
+  };
   // 点画面 = 暂停 / 继续（和图片模式「点画面播 / 停动图」同一个手感）。
   // 控制条和两角箭头是另一层，点它们不会落到这儿，所以不冲突。
   v.onclick = () => { if (v.paused) startPlay(v, id); else v.pause(); };
@@ -1084,6 +1764,7 @@ function showVideo(j, id){
                      ready_ms: Math.round(performance.now() - tOpen), buf: Math.round((v.buffered && v.buffered.length ? v.buffered.end(0) : 0) * 10) / 10 });
   };
   v.onplaying = () => {
+    if (!isCurrentVideo()) return;
     cancelWatchdog(v);                          // 在播了，同样取消
     if (v.dataset.stallAt) {
       const ms = Date.now() - Number(v.dataset.stallAt);
@@ -1095,6 +1776,7 @@ function showVideo(j, id){
       if (j && j.images && j.images.length) { v.pause(); v.remove(); showImages(j, id); return; }
       onBadVideo(id, 'novideo'); return;
     }
+    noteWatch(id, v);
     v.style.visibility = ''; skipRun = 0; preFails = 0;
     setStat(roamTag() + statPreloaded());
     paintBackdrop();                   // 已经在播的（预载搬进来的那条）不会有 loadeddata：这里补一次背景
@@ -1108,9 +1790,6 @@ function showVideo(j, id){
   // 卡顿：waiting/stalled 开始计时，恢复播放时上报停了多久（优化要的是这个数，不是次数）
   v.onwaiting = () => { if (!v.dataset.stallAt) v.dataset.stallAt = String(Date.now()); };
   v.onstalled = () => { if (!v.dataset.stallAt) v.dataset.stallAt = String(Date.now()); };
-  const videoToken = playToken;
-  const isCurrentVideo = () => videoToken === playToken && playId === id
-    && screenBox().querySelector('video.vp') === v;
   v.onerror = () => {
     if (!isCurrentVideo()) return;
     const code = v.error && v.error.code;
@@ -1198,12 +1877,12 @@ function armWatchdog(v, id){
   cancelWatchdog();
   const token = playToken;
   const isCurrentWatchdog = () => token === playToken && playId === id
-    && screenBox().querySelector('video.vp') === v;
+    && screenBox().querySelector('video.vp:not(.vplive)') === v;
   v.dataset.wd = String(token);
   _wdTimer = setTimeout(() => {
     _wdTimer = null;
     const scr = screenBox();
-    const cur = scr ? scr.querySelector('video.vp') : null;
+    const cur = scr ? scr.querySelector('video.vp:not(.vplive)') : null;
     // 画面上的必须还是这一条、元素没换过（dataset.wd 对得上这次）才动手
     if (!cur || cur.dataset.aid !== id || cur.dataset.wd !== String(token)) return;
     if (!isCurrentWatchdog()) return;
@@ -1220,7 +1899,7 @@ function armWatchdog(v, id){
         // 不能只 openPlay(id)：showVideo 的复用守卫是「id 没变就不重设 src」，
         // 卡死的这条 id 正好没变 → src 永远灌不回去 → 画面永远黑（2026-11-06 实测，
         // test_long_session 第 7 条红的）。先把身份清掉，让它按"新条目"重开一遍。
-        const live = screenBox() ? screenBox().querySelector('video.vp') : null;
+        const live = screenBox() ? screenBox().querySelector('video.vp:not(.vplive)') : null;
         if (live && live.dataset.aid === id) {
           live.dataset.aid = '';
           live.removeAttribute('src');
@@ -1274,9 +1953,20 @@ function imgRender(){
   }
   im.style.visibility = 'hidden';                 // 换张先藏、加载好再显，不留上一张的残影
   im.dataset.try = '0';
-  im.onload = () => { im.style.visibility = ''; skipRun = 0; preFails = 0; paintBackdrop(); applyRot(); };
+  const token = playToken, id = imgState.id;
+  im.onload = () => {
+    if (token !== playToken || playId !== id || !scr.contains(im) || !im.naturalWidth) return;
+    noteWatch(id);
+    im.style.visibility = ''; skipRun = 0; preFails = 0; paintBackdrop(); applyRot();
+  };
   im.src = e.url;
-  imgLiveAuto();                       // 实况：这张的动图**自动循环**播（静音，声音交给配乐）
+  imgLiveAuto();                       // 实况：这张的动图自动循环播，声音交给配乐
+  const live = scr.querySelector('video.vplive');
+  const button = document.getElementById('cplay');
+  button.disabled = !live;
+  const sync = () => { button.dataset.state = live && !live.paused ? 'playing' : 'paused'; };
+  if (live) live.onplay = live.onpause = sync;
+  sync();
   statBase = imgBase();
   setStat('');
   applyRot();
@@ -1285,7 +1975,10 @@ function imgStep(d){
   if (!imgState) return false;
   const i = imgState.i + d;
   if (i < 0 || i >= imgState.n) return false;     // 到头了：调用方去换条（末张 → 下一条）
-  imgState.i = i; imgRender(); return true;
+  imgState.i = i;
+  imgRender();
+  primeSelf();
+  return true;
 }
 // ---- 配乐（2026-10-11）：图集/实况帖 = 照片 + 一段配乐。进图片模式就自动放（循环），
 // 关弹层/换条/换形态由 clearScreen 连 <audio> 一起拆掉。
@@ -1363,32 +2056,39 @@ function showImages(j, id){
   const n = (j.images || []).length;
   if (!n) { imgState = null; onBadImage(id); return; }
   imgState = {id: id, j: j, i: 0, n: n};
+  playBox.dataset.media = 'gallery';
   imgMusicStart(j);                    // 图集/实况的「内容」就是照片 + 配乐（抖音也这么放）
   imgRender();
-  primeSelf(j, id);                    // 当前条全张 + 实况 + 配乐灌缓存：翻「张」零等待
-  ensurePreload(id);                   // 上下条（视频/图集）继续预热
+  primeSelf();
+  ensurePreload(id);
   applyRot();
 }
-// 把当前条图集/实况的**全部资源**灌进 preSelf 槽，让翻张和实况动图都走缓存。
-// 主画面那张不用灌（imgRender 已经挂在屏幕上了）；灌的是「之后要翻到的」那些。
-function primeSelf(j, id){
-  const p = {id: id, meta: j, els: []};
-  for (const im of (j.images || [])) {
-    const u = im.url || (im.urls && im.urls[0]); if (!u) continue;
-    const img = new Image(); img.referrerPolicy = 'no-referrer'; img.dataset.aid = id;
-    img.src = u; p.els.push(img);
-    const lv = im.live && (im.live.url || (im.live.urls && im.live.urls[0]));
-    if (lv) {
-      const v = document.createElement('video');
-      v.preload = 'auto'; v.muted = true; v.playsInline = true;
-      v.setAttribute('referrerpolicy', 'no-referrer'); v.dataset.aid = id;
-      v.src = lv; p.els.push(v);
-    }
+function preloadImage(entry, id){
+  const url = entry && (entry.url || (entry.urls && entry.urls[0]));
+  if (!url) return null;
+  const img = new Image();
+  img.referrerPolicy = 'no-referrer';
+  img.dataset.aid = id;
+  img.src = url;
+  return img;
+}
+// 主画面负责当前张和实况。离屏只保留前一张、后两张的静图。
+function primeSelf(){
+  const {id, j, i} = imgState;
+  const keep = [i + 1, i + 2, i - 1];
+  const slot = preSelf || {els: []};
+  const retained = slot.els.filter(img => keep.includes(Number(img.dataset.index)));
+  dropSlot({els: slot.els.filter(img => !retained.includes(img))});
+  for (const index of keep) {
+    if (retained.some(img => Number(img.dataset.index) === index)) continue;
+    const img = preloadImage(j.images[index], id);
+    if (!img) continue;
+    img.dataset.index = index;
+    preBoxEl().appendChild(img);
+    retained.push(img);
   }
-  const mu = j.music && j.music.url;
-  if (mu) { const a = document.createElement('audio'); a.preload = 'auto'; a.muted = true; a.dataset.aid = id; a.src = mu; p.els.push(a); }
-  for (const el of p.els) preBoxEl().appendChild(el);
-  preSelf = p;
+  slot.els = retained;
+  preSelf = slot;
 }
 // ---- 放不出来的：标记 + 跳过（不卡、不露）----
 // 「真没了」和「暂时拉不到」是两类，标法不一样（2026-11-06 用户报「刷太久视频没法显示」）：
@@ -1400,7 +2100,7 @@ function primeSelf(j, id){
 function onBadVideo(id, code, isTransient){
   if (isTransient) markSoftBad(id); else markBad(id);
   skipRun++;
-  const v = document.querySelector('#play video');
+  const v = screenBox().querySelector('video.vp:not(.vplive)');
   if (v && v.dataset.aid === id) v.style.visibility = 'hidden';   // 坏画面立刻藏起来，连一帧都不留
   if (preFwd && preFwd.id === id) { dropSlot(preFwd); preFwd = null; }
   if (preBwd && preBwd.id === id) { dropSlot(preBwd); preBwd = null; }
@@ -1426,7 +2126,7 @@ function onBadVideo(id, code, isTransient){
 // ---- 播完怎么办 ----
 function onEnded(){
   if (playMode === 'loop') {
-    const v = document.querySelector('#play video');
+    const v = curVideo();
     if (v) { v.currentTime = 0; startPlay(v, playId); }   // 重播也可能被自动播放策略拦，走统一入口
     return;
   }
@@ -1482,13 +2182,12 @@ function clearPreload(keepSelf = false){
   preFwd = preBwd = null;
   if (!keepSelf) { dropSlot(preSelf); preSelf = null; }
 }
-// 状态行尾部：上下各预载了没有，当前条图集是否全量灌好。视频不报张数，图集/实况报「已预载 N 张」。
 function statPreloaded(){
   const s = [];
   if (preFwd) s.push('下一条已预载');
   if (preBwd) s.push('上一条已预载');
-  if (preSelf && preSelf.meta && (preSelf.meta.images || []).length)
-    s.push('本条 ' + preSelf.meta.images.length + ' 张已预载');
+  const ready = preSelf ? preSelf.els.filter(img => img.complete && img.naturalWidth).length : 0;
+  if (ready) s.push('本条 ' + ready + ' 张已预载');
   return s.join(' · ');
 }
 // 取走某方向预载槽里的**主视频**元素（搬进画面复用它已缓冲的字节）。
@@ -1512,38 +2211,14 @@ function takePreMain(id){
   if (preFwd === pair) preFwd = null; else preBwd = null;
   return main;
 }
-// 把一个方向的「要播什么」灌进预载容器，让浏览器把字节都缓存好。
-// 视频：一个 <video>（静音预载，真播时搬进画面去掉 muted）。
-// 图集/单图/实况：全部照片 <img> + 每张实况自带的 mp4 <video> + 配乐 <audio> 一起灌 ——
-// 这样翻「张」和换「条」都是瞬时命中缓存，不等网络。
+// 相邻图集只预载首张静图。视频仍可直接搬进画面复用。
 function primeSlot(want, j, slotName){
   if (!(j && j.ok) || playId === null) return;
   const isImg = (j.kind === 'album' || j.kind === 'image' || j.kind === 'live');
   const p = {id: want, meta: j, els: []};
   if (isImg) {
-    // 图集/实况：图片 + 实况 mp4 + 配乐全灌（resolver 已把能播的镜像探好，直接用）
-    for (const im of (j.images || [])) {
-      const u = im.url || (im.urls && im.urls[0]); if (!u) continue;
-      const img = new Image(); img.referrerPolicy = 'no-referrer'; img.dataset.aid = want;
-      img.onerror = () => { p.imgDead = true; };     // 单张失败：留痕，不作废整槽
-      img.src = u;
-      // 缓存兜底：imgref 拿不到也没关系，浏览器内存缓存还在
-      p.els.push(img);
-      const lv = im.live && (im.live.url || (im.live.urls && im.live.urls[0]));
-      if (lv) {
-        const v = document.createElement('video');
-        v.preload = 'auto'; v.muted = true; v.playsInline = true;
-        v.setAttribute('referrerpolicy', 'no-referrer'); v.dataset.aid = want;
-        v.onerror = () => { p.dead = true; };        // 实况 mp4 坏了：整槽不能用
-        v.src = lv; p.els.push(v);
-      }
-    }
-    const mu = j.music && j.music.url;
-    if (mu) {
-      const a = document.createElement('audio'); a.preload = 'auto'; a.muted = true;
-      a.onerror = () => { p.audioDead = true; };
-      a.dataset.aid = want; a.src = mu; p.els.push(a);
-    }
+    const img = preloadImage(j.images && j.images[0], want);
+    if (img) p.els.push(img);
   } else {
     // 视频：静音预载（真播时复用这个元素、去掉 muted）
     // 2026-10-28：预载失败必须留痕 —— 以前设完 src 就没人管，坏元素照样被 takePreMain
@@ -1638,10 +2313,12 @@ function startResolver(){
 }
 function playMedia(id, d){
   const token = ++playToken;
+  hideCtlBar();
   // 全屏元素是画面里那个 <video> 时**不能在这里清屏**：一清就退出全屏（见 showVideo 的注释）。
   // 留着它继续播到最后一步再换 src，顺带也没了切换时的黑屏空档。
   const feNow = document.fullscreenElement;
   if (!(feNow && feNow.tagName === 'VIDEO' && screenBox().contains(feNow))) clearScreen();
+  hideCtlBar();
   setStatus('正在取直链…');
   // 2026-11-06 加 `fresh` 重载：软坏名单里的条目再播时**跳过 25 分钟本地缓存**重取一遍直链
   // （签名可能已过期，拿缓存里的旧链等于原样再撞一次 403 白试）。
@@ -1661,6 +2338,7 @@ function playMedia(id, d){
       }
       // 已删 / 所有镜像都出不来字节：**不退回官方播放器**（那会露出「当前内容无法播放」），直接跳过
       if (j && j.err === 'gone') { onBadVideo(id, 'gone'); return; }
+      if (j && j.err === 'unavailable') { onBadVideo(id, 'unavailable', true); return; }
       const why = (j && j.err === 'cookie') ? '登录态过期，跑一次「更新库」' : '直链取不到';
       _plog('mode', { id: id, mode: 'iframe', err: (j && j.err) || '', play_ms: Math.round(performance.now() - tOpen) });
       showFrame(id, '官方播放器 · ' + why);
@@ -1711,33 +2389,41 @@ function playMedia(id, d){
    用户原话「记忆只针对单个视频，不要影响其他视频」—— 上一版的全局默认角度会串味，
    A 转了 90°，B 开播也跟着歪，所以那套删了。现在是 aweme_id -> 角度 的持久化表：
      · rotMap —— 本次会话里转过的（含临时转、还没点记住的）；
-     · rotKeep —— 点过 ⇲ 的，存 localStorage，跨重建 / 跨会话都在。
+     · rotKeep —— 点过 ⇲ 的，随个人数据保留。
    两个都不做任何自动猜测，全是手动点出来的。 */
 const ROT_KEY = 'bridge.rot.per';
-const LEGACY_ROT_KEY = 'bridge.rot.default';   // 旧版全局角度：没法判断归哪个视频，直接丢弃
-const rotMap = new Map();           // aweme_id -> 0 / 90 / 180 / 270（本次会话）
-let rotKeep = {};                   // aweme_id -> 角度（持久化，只有点过 ⇲ 的才在里面）
-let playRot = 0;
-try {
-  const raw = JSON.parse(localStorage.getItem(ROT_KEY) || '{}');
-  if (raw && typeof raw === 'object') {
-    for (const k of Object.keys(raw)) {
-      const v = parseInt(raw[k], 10);
-      if (v === 90 || v === 180 || v === 270) rotKeep[k] = v;   // 只认四分之一圈
-    }
-  }
-} catch (e) { rotKeep = {}; }
-try { localStorage.removeItem(LEGACY_ROT_KEY); } catch (e) {}
-function saveRotKeep(){
+function readRotKeep(){
+  const keep = Object.create(null);
   try {
-    if (Object.keys(rotKeep).length) localStorage.setItem(ROT_KEY, JSON.stringify(rotKeep));
-    else localStorage.removeItem(ROT_KEY);
+    const raw = JSON.parse(readPersonalSetting(ROT_KEY) || '{}');
+    if (personalObject(raw)) for (const [id, angle] of Object.entries(raw)) {
+      const v = parseInt(angle, 10);
+      if (v === 90 || v === 180 || v === 270) keep[id] = v;
+    }
   } catch (e) {}
+  return keep;
+}
+const rotMap = new Map();
+let rotKeep = readRotKeep();
+let playRot = 0;
+function saveRotKeep(id){
+  try {
+    if (personalAccount) {
+      const angle = rotKeep[id];
+      changePersonalField('settings', current => {
+        const rotation = {...current?.rotation};
+        if (angle) rotation[id] = angle;
+        else delete rotation[id];
+        return {...current, rotation};
+      });
+    } else writePersonalSetting(ROT_KEY, Object.keys(rotKeep).length ? JSON.stringify(rotKeep) : null);
+  } catch (e) { toast('旋转偏好未保存。'); }
 }
 function rotKeepFor(id){ const v = rotKeep[id]; return (v === 90 || v === 180 || v === 270) ? v : 0; }
 function rotTarget(){
   const scr = screenBox(); if (!scr) return null;
-  return scr.querySelector('video.vp, img.vp');
+  if (imgState && imgState.spread) return scr.querySelector('.gallery-spread');
+  return scr.querySelector('video.vp:not(.vplive), img.vp:not(.spread-image)');
 }
 function applyRot(){
   const el = rotTarget(); if (!el) return;
@@ -1786,12 +2472,13 @@ function setRotKeep(id, angle){
   if (!id) return;
   if (a === 90 || a === 180 || a === 270) rotKeep[id] = a;
   else delete rotKeep[id];
-  saveRotKeep();
+  saveRotKeep(id);
   paintRotKeep();
 }
 /* 点 ⇲：这条已记住当前角度 → 取消（画面转正）；否则记住当前角度。 */
 function toggleRotKeep(){
   if (!rotTarget()) { if (playBox.classList.contains('on')) toast('官方播放器不支持旋转'); return; }
+  if (!personalEditAllowed()) return;
   const id = playId;
   const kept = rotKeepFor(id);
   if (kept !== 0 && playRot === kept) {
@@ -1816,33 +2503,175 @@ function setRotEnabled(on){
 }
 document.getElementById('plrot').onclick = cycleRot;
 document.getElementById('plrotkeep').onclick = toggleRotKeep;
-paintRotKeep();     // 初始态：从 localStorage 读到的默认角度要立刻反映在按钮上
+paintRotKeep();     // 初始角度要立刻反映在按钮上
 
+const playerViewport = playBox.querySelector('.screen');
+const playerHud = document.getElementById('playerHud');
+const playerMore = document.getElementById('playerMore');
+const playerMoreBtn = document.getElementById('plmore');
+if (playerHud) new ResizeObserver(applyRot).observe(screenBox());
+function focusPlayer(){ (playerHud ? playerViewport : document.getElementById('plclose')).focus({preventScroll:true}); }
+let playerOperationMode = false;
+let hudIdleTimer, hudFadeTimer;
+let hudDrag = null;
+const hudReducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const hudControls = 'button,select,input,.player-panel,.clip-pick,#plvol';
+function playerHudVisible(){ return playBox.classList.contains('show-controls'); }
+function showPlayerHud(){
+  clearTimeout(hudFadeTimer);
+  playerHud.hidden = false;
+  playerHud.inert = false;
+  playBox.classList.add('show-controls');
+}
+function hidePlayerHud(animate){
+  clearTimeout(hudFadeTimer);
+  if (playerHud.contains(document.activeElement)) focusPlayer();
+  playBox.classList.remove('show-controls');
+  playerHud.inert = true;
+  if (animate && !hudReducedMotion.matches) {
+    hudFadeTimer = setTimeout(() => { playerHud.hidden = true; }, 150);
+  } else playerHud.hidden = true;
+}
+function scheduleHudFade(){
+  clearTimeout(hudIdleTimer);
+  if (!playerOperationMode || !playerHudVisible()) return;
+  const playing = Array.from(screenBox().querySelectorAll('video,audio')).some(media => !media.paused && !media.ended);
+  if (!playing || hudDrag || (playerHud.hasAttribute('data-keyboard') && playerHud.contains(document.activeElement)) ||
+      playerHud.querySelector(`:is(${hudControls}):hover,.player-panel:not([hidden])`)) return;
+  hudIdleTimer = setTimeout(() => {
+    const speed = document.getElementById('plspeed');
+    // The native picker can outlive pointer hover without changing the value.
+    const waitForPicker = () => {
+      if (speed.matches(':open')) hudIdleTimer = setTimeout(waitForPicker, 100);
+      else scheduleHudFade();
+    };
+    if (speed.matches(':open')) waitForPicker();
+    else hidePlayerHud(true);
+  }, 3000);
+}
+function setPlayerHud(visible){
+  if (!playerHud) return;
+  playerOperationMode = visible;
+  if (visible){
+    showPlayerHud();
+    scheduleHudFade();
+    return;
+  }
+  clearTimeout(hudIdleTimer);
+  clearHudDrag();
+  if (!playerHud.hidden){
+    closeClipPicker();
+    setPlayerMore(false);
+    const comments = document.getElementById('commentsToggle');
+    if (comments?.getAttribute('aria-expanded') === 'true') comments.click();
+    focusPlayer();
+  }
+  hidePlayerHud(false);
+}
+function clearHudDrag(event){
+  if (!hudDrag || (event && event.pointerId !== hudDrag.pointerId)) return;
+  hudDrag.target.closest('#plvol')?.removeAttribute('data-dragging');
+  hudDrag = null;
+  scheduleHudFade();
+}
+function setPlayerMore(visible, restoreFocus = false){
+  if (!playerMore || playerMore.hidden === !visible) return;
+  const comments = document.getElementById('commentsToggle');
+  if (visible && comments?.getAttribute('aria-expanded') === 'true') comments.click();
+  playerMore.hidden = !visible;
+  playerMoreBtn.setAttribute('aria-expanded', String(visible));
+  if (restoreFocus) playerMoreBtn.focus({preventScroll:true});
+}
+function dockPlayerNotices(target){
+  for (const el of [document.getElementById('toast'), freshPill, diagEl]){
+    if (el && el.parentElement !== target) target.append(el);
+  }
+}
 let playReturnFocus = null;
 let playReturnCard = null;
-function openPlay(id){
+let playReturnView = null;
+let watchSession;
+function noteWatch(id, video){
+  if (!watchSession || watchSession.id !== id || playId !== id) return;
+  if (video && watchSession.video !== video){
+    watchSession.video = video;
+    watchSession.token = playToken;
+  }
+  if (watchSession.started) return;
+  watchSession.started = true;
+  if (video && personalAccount && personalReady){
+    const position = personalData.progress?.[id]?.position;
+    if (Number.isFinite(position) && position >= 3 && position < video.duration - 1) video.currentTime = position;
+    watchSession.position = Math.floor(video.currentTime);
+  }
+  recordRecent(id);
+}
+function saveWatchProgress(force, ended = false){
+  const watch = watchSession;
+  if (!personalAccount || !watch?.video || watch.id !== playId || watch.token !== playToken) return;
+  const {video, id} = watch;
+  if (!Number.isFinite(video.duration) || !Number.isFinite(video.currentTime) || video.seeking) return;
+  const position = ended || video.currentTime >= video.duration - 1 ? 0 : Math.floor(video.currentTime);
+  const last = watch.position ?? 0;
+  if (force ? last === position && !ended : Math.abs(position - last) < 5) return;
+  watch.position = position;
+  const duration = video.duration;
+  changePersonalField('progress', current => {
+    const progress = {...current};
+    if (position >= 3) progress[id] = {position, duration};
+    else delete progress[id];
+    return progress;
+  });
+}
+function openPlay(id, fullscreen = false){
+  const d = itemOf(id); if (!d) return;
   const opening = !playBox.classList.contains('on');
   if (opening){
     playReturnFocus = document.activeElement;
     const card = playReturnFocus && playReturnFocus.closest('#grid .card');
     playReturnCard = card ? {id:card.dataset.id, action:playReturnFocus.dataset.action} : null;
+    playReturnView = fullscreen ? {
+      tab, key: viewKey(), batch: ST[tab].batch, y: window.scrollY,
+      width: window.innerWidth, height: window.innerHeight,
+      anchor: card ? {id: card.dataset.id, top: card.getBoundingClientRect().top} : captureAnchor(),
+      focus: card?.dataset.id || id
+    } : null;
   }
-  const d = itemOf(id); if (!d) return;      // 作者池里的条目可能来自另一个标签
+  saveWatchProgress(true);
+  watchSession = {id};
+  closeClipPicker(!opening);
   tOpen = (typeof performance !== 'undefined' ? performance.now() : Date.now());  // 打点起点
   playId = id; ST[tab].focus = id;
   playRot = rotMap.has(id) ? rotMap.get(id) : rotKeepFor(id);   // 只看这一条自己的记录
   paintRotKeep();      // 换条就得重画：别让上一条的「已记住」留在按钮上
   if (playMode === 'roam') roamMark(id);   // 漫游：记下路径，← 才能回到刚才那条
+  playBox.classList.add('on');
+  document.body.classList.add('playon');
+  if (opening){
+    dockPlayerNotices(playerViewport);
+    setPlayerMore(false);
+    setPlayerHud(false);
+    focusPlayer();
+    // Request before any resolver or media promise loses the library gesture.
+    if (fullscreen) enterPlayerFullscreen();
+  }
   playMedia(id, d);                // 直链优先（一点就播），拿不到才退回官方 iframe
-  document.getElementById('pltag').textContent = LABEL[tab];
-  document.getElementById('plexc').hidden = (tab !== 'hot') || !!authorMode;   // 作者模式只读，不露移出
+  document.getElementById('pltag').textContent = organizeQueue ? organizeQueue.title : LABEL[tab];
+  document.getElementById('plexc').hidden = (tab !== 'hot') || !!authorMode || !!organizeQueue;   // 作者模式只读，不露移出
   // 文案和标签拆开两块（视觉分层 + 方便复制/查找）：正文可点复制整段，
   // 标签是 lavender chip（点单个 chip 复制，行尾 ⧉ 复制全部）
   setSideText(document.getElementById('ptext'), document.getElementById('ptags'), d.desc);
-  paintAuthorRow(d);      // 平时是「作者 · ♥ n」；作者模式下变成「← 返回」入口（列表高亮也跟着走）
+  const title = document.getElementById('playerTitle');
+  const author = document.getElementById('playerAuthor');
+  if (title) {
+    title.textContent = splitDesc(d.desc).text || d.desc || '无标题';
+    title.title = title.textContent;
+  }
+  if (author) author.textContent = d.author ? '@' + d.author : '';
+  paintAuthorRow(d);
   // 分类页的时间窗是按**发布月**算的（重看池按发布排序更顺），所以这一行写清楚"发布于"，
   // 别让人以为这条是 10-24 才被收藏进来的。
-  document.getElementById('plwin').textContent = LABEL[tab] + ' ' +
+  document.getElementById('plwin').textContent = organizeQueue ? (d.publish || '发布时间未知') : LABEL[tab] + ' ' +
     (tab === 'hot' && d.time_window ? '发布 ' + d.time_window + (d.sources ? ' · 原' + d.sources : '')
                                     : (d.window || '时间未知'));
   document.getElementById('plpub').textContent = (d.publish || '—');
@@ -1859,70 +2688,114 @@ document.getElementById('plopen').onclick = () => openDouyin(id);
     lk.textContent = ok ? '✓ 已复制' : '复制失败';
     setTimeout(() => { lk.textContent = '复制链接'; }, 900);
   });
-  playBox.classList.add('on');
-  document.body.classList.add('playon');
-  if (opening) document.getElementById('plclose').focus();
   // 网格里的高亮跟着走（关掉时一眼看见看到哪条了）—— 只改 class：
   // 顺序 / 漫游播放时每换一条都会走到这儿，684 张那批整块重建一次就是 20ms
   paintFocus();
   document.dispatchEvent(new CustomEvent('bridge:playchange', {detail:{id:String(id)}}));
 }
-function closePlay(){
+function closePlay(nativeFullscreenExit = false){
+  saveWatchProgress(true);
+  watchSession = null;
   playSpaceDown = false;
   dropAuthorMode();                 // 关播放层 = 也离开作者模式（只还原状态，不重开那条）
   playToken++;                     // 关闭后晚到的解析响应不得重建画面
   playId = null;
   document.dispatchEvent(new CustomEvent('bridge:playclose'));
+  closeClipPicker();
+  setPlayerMore(false);
+  setPlayerHud(false);
+  dockPlayerNotices(document.body);
+  // 全屏子树外的网格暂时不可聚焦，等浏览器真正退出全屏再归还焦点。
+  const exiting = playBox.contains(document.fullscreenElement) ? exitPlayerFullscreen() :
+    nativeFullscreenExit === true ? Promise.resolve() : null;
   cancelWatchdog();
   playBox.classList.remove('on');
   document.body.classList.remove('playon');
   clearScreen();                    // 停播：iframe / <video> / 图集 <img> 一起拆（不留后台声音）
   clearPreload();                   // 预载也跟着停：别在后台接着缓冲
   imgState = null;
-  let back = playReturnFocus && playReturnFocus.isConnected ? playReturnFocus : null;
-  if (!back && playReturnCard){
-    const card = Array.from(document.querySelectorAll('#grid .card')).find(el => el.dataset.id === playReturnCard.id);
-    back = card && (card.querySelector('[data-action="' + playReturnCard.action + '"]') || card.querySelector('.shot-play'));
-  }
-  if (!back && playReturnCard) back = document.querySelector('#grid .card .shot-play') || document.getElementById('search');
-  if (back) back.focus({preventScroll:true});
-  playReturnFocus = null; playReturnCard = null;
+  const returnFocus = playReturnFocus, returnCard = playReturnCard, view = playReturnView;
+  playReturnFocus = null; playReturnCard = null; playReturnView = null;
+  const token = playToken;
+  const restore = () => {
+    if (token !== playToken || playId) return;
+    let focusedCard;
+    if (view && tab === view.tab && viewKey() === view.key){
+      if (ST[tab].batch !== view.batch) setBatch(view.batch, false);
+      ST[tab].focus = view.focus;
+      focusedCard = paintFocus();
+      if (!restoreAnchor(view.anchor)) window.scrollTo({top: view.y, behavior:'instant'});
+    }
+    let back = returnFocus?.isConnected ? returnFocus : null;
+    if (!back && returnCard){
+      const card = document.querySelector('#grid .card[data-id="' + CSS.escape(returnCard.id) + '"]');
+      if (card){
+        showFeedCard(card);
+        back = card.querySelector('[data-action="' + returnCard.action + '"]') || card.querySelector('.shot-play');
+      }
+    }
+    if (view && focusedCard && !returnCard) back = focusedCard.querySelector('.shot-play') || back;
+    if (!back && returnCard) back = document.querySelector('#grid .card .shot-play') || document.getElementById('search');
+    back?.focus({preventScroll:true});
+  };
+  if (exiting && view){
+    // DOM fullscreen exits before WebView2 restores the native window's size.
+    exiting.then(() => {
+      const deadline = performance.now() + 500;
+      const restoreWhenResized = () => {
+        if (token !== playToken) return;
+        if ((window.innerWidth === view.width && window.innerHeight === view.height) || performance.now() >= deadline){
+          restore();
+          return;
+        }
+        requestAnimationFrame(restoreWhenResized);
+      };
+      requestAnimationFrame(restoreWhenResized);
+    });
+  } else if (exiting) exiting.then(restore);
+  else restore();
 }
 function stepPlay(delta){                 // 手动换条也走同一套：批边界自动跨，只有库头/库尾才灰
   gotoPlay(delta > 0 ? nextForPlay(playId) : prevForPlay(playId));
 }
-// 放大：只把画面那一格丢进全屏（右栏信息自然消失）。Esc 先退全屏、再按一次才关弹层。
+function enterPlayerFullscreen(){
+  if (!document.fullscreenElement && playBox.requestFullscreen){
+    playBox.requestFullscreen({navigationUI:'hide'}).catch(() => {});
+  }
+}
+let fullscreenPlayerElement = null;
+let keepPlayingOnFullscreenExit = false;
+function exitPlayerFullscreen(keepPlaying = false){
+  if (!document.fullscreenElement) return;
+  keepPlayingOnFullscreenExit = keepPlaying;
+  return document.exitFullscreen().catch(() => { keepPlayingOnFullscreenExit = false; });
+}
 function toggleBig(){
-  const el = document.querySelector('#play .screen');
-  if (!el) return;
-  // 全屏走满屏时**不要 Zen/Chrome 那条「此文档已进入全屏模式 / Esc」的浮层**
-  // （2026-10-25 用户要求：全屏以后别显示）。它时长有限、又会盖住画面顶部。
-  // 两个都写：Chrome 系认 navigationUI；写不进去也无害（Firefox 还多认 unprefixed）。
-  const opts = { navigationUI: 'hide' };
-  if (document.fullscreenElement) document.exitFullscreen();
-  else if (el.requestFullscreen) el.requestFullscreen(opts);
+  if (document.fullscreenElement) exitPlayerFullscreen(true);
+  else enterPlayerFullscreen();
 }
 document.addEventListener('fullscreenchange', () => {
-  // 全屏有两种入口：我们自己的 ⛶/F（全屏的是 #play .screen）和**视频原生控件/双击**
-  // （全屏的是 <video>）。后者在换条时会掉：旧 <video> 被拆掉，浏览器就退出全屏了。
-  // 所以一发现全屏元素是 video，立刻「升级」成它的容器 .screen —— 画面完全一样（.screen 里就装着
-  // 这个视频，object-fit:contain），但换条只换子元素，全屏不掉。已处于全屏时换全屏元素不需要
-  // 新的用户手势，所以自动接续也成立。
-  // 别想着把原生全屏「升级」成 .screen 全屏：requestFullscreen() 换全屏元素需要**新的用户手势**
-  // （进原生全屏那次手势已经被消费），实测延后一拍再请求报 "Permissions check failed"，
-  // 自动接续那条路上更是完全没有手势。真正的解法在 showVideo()：全屏元素是那个 <video> 时
-  // 换条不拆它、复用它只换 src（见那里的注释）。
+  const element = document.fullscreenElement;
+  const on = playBox.contains(element);
+  const previous = fullscreenPlayerElement;
+  const keepPlaying = keepPlayingOnFullscreenExit;
+  fullscreenPlayerElement = on ? element : null;
+  keepPlayingOnFullscreenExit = false;
+  if (on && !playBox.classList.contains('on')) { exitPlayerFullscreen(); return; }
+
   const b = document.getElementById('plbig');
-  if (!b) return;
-  const on = !!document.fullscreenElement;
   b.dataset.state = on ? 'exit' : 'full';
-  b.title = on ? '退出全屏（F / Esc）' : '全屏（F）';
-  stillBox(); paintBackdrop(); applyRot();   // 进出全屏：尺寸走 CSS，背景层与旋转都按新画面重算
+  b.title = on ? '退出全屏（F）' : '全屏（F）';
+  b.setAttribute('aria-label', b.title);
+  // WebView2 can consume physical Escape before the page receives keydown.
+  if (!on && previous?.isConnected && !keepPlaying && playBox.classList.contains('on')){
+    closePlay(true);
+    return;
+  }
+  stillBox();
+  paintBackdrop();
 });
-// ---- 自绘控制条（直链模式）：播放/暂停 + 进度 + 时间 + 上一条/下一条。
-// 不画音量、不画全屏（全屏走 F / 右栏 ⛶，音量交给系统）。iframe 兜底没有我们的 video，
-// 走 hideCtlBar 隐藏、改回角落 ‹/›。全屏始终是 .screen（F / ⛶），所以 .ctl 用 :fullscreen 显示。
-const curVideo = () => document.querySelector('#play video');
+const curVideo = () => screenBox().querySelector('video.vp:not(.vplive)');
 // 倍速与音量一样在本次浏览中保留，视频、实况与配乐使用同一个速度。
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 let playbackRate = 1;
@@ -1948,23 +2821,42 @@ function setSpeedEnabled(on){
 // ---- 音量（2026-10-28）：侧栏一行滑块 + 百分比 + 静音；↑/↓ 或拖动改，M 静音。
 // 作用对象：画面里的直链 <video>（.vplive 是实况动图，故意静音）与图集配乐 audio.imgmusic。
 // iframe 兜底（官方播放器跨域）控不了，整行置灰见 setVolEnabled。
-let volLevel = 1;                      // 0~1，会话内有效（不写 localStorage）
-let volMuted = false;
+// 音量和静音随个人数据保留。官方播放器的音量控件置灰。
+const VOL_KEY = 'bridge.vol';
+function loadVol(){
+  let v = 1, m = false;
+  try {
+    const r = JSON.parse(readPersonalSetting(VOL_KEY) || 'null');
+    if (r && typeof r.v === 'number' && isFinite(r.v)) v = Math.min(1, Math.max(0, r.v));
+    if (r && typeof r.m === 'boolean') m = r.m;
+  } catch (e) {}
+  return { v: v, m: m };
+}
+const _volInit = loadVol();
+let volLevel = _volInit.v;
+let volMuted = _volInit.m;
+function saveVol(){
+  try { writePersonalSetting(VOL_KEY, JSON.stringify({ v: volLevel, m: volMuted })); }
+  catch (e) { toast('音量偏好未保存。'); }
+}
 function volTargets(){
   const s = screenBox(); if (!s) return [];
   return Array.from(s.querySelectorAll('video.vp:not(.vplive), audio.imgmusic'));
 }
 function paintVol(){
   const t = document.getElementById('vtrack');
-  const fill = t ? t.querySelector('i') : null;
   const pct = Math.round(volLevel * 100);
-  if (fill) fill.style.setProperty('--p', pct + '%');
+  if (t){
+    if (t instanceof HTMLInputElement) t.value = pct;
+    (t.querySelector('i') || t).style.setProperty('--p', pct + '%');
+  }
   const n = document.getElementById('vval');
   if (n) n.textContent = volMuted ? '静音' : pct + '%';
   const b = document.getElementById('plmute');
   if (b) {
     b.dataset.state = (volMuted || volLevel === 0) ? 'mute' : 'vol';
-    b.title = volMuted ? '取消静音（M）' : '静音（M）';
+    b.title = volMuted ? '取消静音（Shift+M）' : '静音（Shift+M）';
+    b.setAttribute('aria-label', b.title);
     b.setAttribute('aria-pressed', volMuted ? 'true' : 'false');
   }
 }
@@ -1973,13 +2865,15 @@ function applyVolume(){
   paintVol();
 }
 function setVolume(p){
+  if (!personalEditAllowed()) { paintVol(); return; }
   volLevel = Math.min(1, Math.max(0, p));
   if (volLevel > 0) volMuted = false;   // 往上调 = 取消静音
   applyVolume();
+  saveVol();                            // 用户调音量（拖条 / ↑↓）：记住，下次开就是这里
   clearMuteHint();
 }
-function toggleMute(){ volMuted = !volMuted; applyVolume(); clearMuteHint(); }
-// 用户自己动了音量：把「已静音播放 · 按 M 开声音」这条临时提示收回去，状态行回到正常内容。
+function toggleMute(){ if (personalEditAllowed()) { volMuted = !volMuted; applyVolume(); saveVol(); clearMuteHint(); } }
+// 用户自己动了音量：把「已静音播放 · 按 Shift+M 开声音」这条临时提示收回去，状态行回到正常内容。
 // 只在声音真的恢复（不是静音）时恢复；保持静音时那条提示仍然有用。
 function clearMuteHint(){
   if (volMuted) return;
@@ -1991,6 +2885,7 @@ function setVolEnabled(on){
   const row = document.getElementById('plvol'); if (!row) return;
   if (on) { delete row.dataset.off; row.removeAttribute('title'); }
   else { row.dataset.off = '1'; row.title = '官方播放器不支持调音量'; }
+  row.querySelectorAll('button,input').forEach(el => { el.disabled = !on; });
 }
 function startVolSeek(e){
   const t = document.getElementById('vtrack'); if (!t) return;
@@ -2009,7 +2904,7 @@ function startVolSeek(e){
 // ---- 起播的统一入口（2026-10-28）----
 // 自动换条（播完接续 / 漫游跳条）时没有用户手势，带声 play() 会被浏览器的自动播放策略拒掉
 // （NotAllowedError）。以前 .catch(()=>{}) 一吞，画面就停在那儿不动 —— 漫游最容易遇上。
-// 兜底：被拒就**静音重播一次**（静音自动播放几乎不会被拦），画面先动起来，状态行提示按 M 开声音。
+// 兜底：被拒就**静音重播一次**（静音自动播放几乎不会被拦），画面先动起来，状态行提示按 Shift+M 开声音。
 // 只在被拒时触发，用户手动暂停 / 正常起播都不受影响。
 function startPlay(v, id){
   if (!v) return;
@@ -2022,7 +2917,7 @@ function startPlay(v, id){
     volMuted = true;
     applyVolume();
     const q = v.play(); if (q && q.catch) q.catch(() => {});
-    setStat('已静音播放 · 按 M 开声音');
+    setStat('已静音播放 · 按 Shift+M 开声音');
     _plog('mute_fallback', { id: id, mode: 'direct' });
   });
 }
@@ -2031,7 +2926,7 @@ function ctl(){
   const t = {};
   t.pbtn = document.getElementById('cplay');
   t.track = document.getElementById('ctrack');
-  t.fill = t.track ? t.track.querySelector('i') : null;
+  t.fill = t.track ? t.track.querySelector('i') || t.track : null;
   t.tt = document.getElementById('ctt');
   t.box = document.getElementById('plctl');
   return t;
@@ -2042,22 +2937,45 @@ function ctlTime(){
   if (!v || !c.tt) return;
   const d = v.duration;
   if (d && isFinite(d)) {
-    c.tt.innerHTML = '<b>' + fmt2(v.currentTime) + '</b><span>/ ' + fmt2(d) + '</span>';
+    c.tt.querySelector('b').textContent = fmt2(v.currentTime);
+    c.tt.querySelector('span').textContent = fmt2(d);
+    if (c.track instanceof HTMLInputElement){
+      c.track.disabled = false;
+      c.track.value = Math.round(v.currentTime / d * Number(c.track.max));
+      c.track.setAttribute('aria-valuetext', fmt2(v.currentTime) + ' / ' + fmt2(d));
+    }
     if (c.fill && !ctlSeeking) c.fill.style.setProperty('--p', (v.currentTime / d * 100) + '%');
   }
 }
 function setCtlMode(v){
   const c = ctl(); if (!c.pbtn || !v) return;
+  c.pbtn.disabled = false;
   const on = () => { c.pbtn.dataset.state = v.paused ? 'paused' : 'playing'; };
-  v.onplay = on; v.onpause = on; on();
-  if (v.ontimeupdate !== ctlTime) v.ontimeupdate = ctlTime;
+  v.onplay = on;
+  v.onpause = personalAccount ? () => { on(); if (curVideo() === v) saveWatchProgress(true); } : on;
+  on();
+  v.ontimeupdate = personalAccount ? () => { ctlTime(); if (curVideo() === v) saveWatchProgress(false); } : ctlTime;
+  v.ondurationchange = ctlTime;
 }
 function showCtlBar(){
-  // 侧栏控制条常驻（bridge-ui 版），不再有画面浮层；这里只同步播放按钮状态
+  playBox.dataset.media = 'video';
   setCtlMode(curVideo());
+  ctlTime();
 }
 function hideCtlBar(){
+  delete playBox.dataset.media;
   const b = imgBar(); if (b) b.style.display = 'none';
+  const c = ctl();
+  c.pbtn.dataset.state = 'paused';
+  c.pbtn.disabled = true;
+  if (c.track instanceof HTMLInputElement) {
+    c.track.disabled = true;
+    c.track.value = 0;
+    c.track.removeAttribute('aria-valuetext');
+    c.fill.style.setProperty('--p', '0%');
+    c.tt.querySelector('b').textContent = '0:00';
+    c.tt.querySelector('span').textContent = '0:00';
+  }
 }
 function startCtlSeek(e){
   const c = ctl(), v = curVideo(); if (!c.track || !v) return;
@@ -2079,7 +2997,8 @@ function openVideo(id){
   // 回收站里的都是**已经确认放不出来**的（解析服务判的 gone，才会被记进去）——再走页内播放
   // 只会空转一次再跳到下一条，反而干扰。那一栏点卡片直接去抖音原页，让你自己确认还在不在。
   if (tab === 'bin') { openDouyin(id); return; }
-  openPlay(id);
+  if ((IDX[viewKey()] || {})[id] && IDX[viewKey()][id].dead) return;   // 失效条目：放不出来，别白试
+  openPlay(id, true);
 }
 // 把「哪张卡带焦点」这件事单独画出来：**只改两张卡的 class**，不重建网格。
 // 为什么必须这么做：J/K 连按是这一页最热的操作，而 render() 会把整批卡片的 innerHTML 重写一遍
@@ -2094,11 +3013,35 @@ function paintFocus(from){
     if (el.dataset.id !== now) el.classList.remove('focus');
   });
   const el = document.querySelector('#grid [data-id="' + now + '"]');
-  if (el) el.classList.add('focus');
+  if (el){ showFeedCard(el); el.classList.add('focus'); }
   return el;
 }
 function move(delta){
   flushSearchRender();
+  // 全局快排 / 贯通视图：在"已挂进 DOM 的卡片"里前后移（不重建整表；还没挂到的段随滚动自然补上）
+  if (stackActive() || feedActive()){
+    const cards = mountedCards();
+    if (!cards.length) return;
+    let i = cards.findIndex(c => c.dataset.id === ST[tab].focus);
+    i = i < 0 ? 0 : Math.min(cards.length-1, Math.max(0, i + delta));
+    const from = ST[tab].focus, next = cards[i].dataset.id;
+    ST[tab].focus = next;
+    if (next !== from){
+      const el = paintFocus(from);
+      if (el){
+        const active = document.activeElement;
+        if (active && active.closest('#grid .card')){
+          const action = active.dataset.action;
+          const equivalent = action && el.querySelector('[data-action="' + action + '"]');
+          (equivalent || el.querySelector('.shot-play')).focus({preventScroll:true});
+        }
+        el.scrollIntoView({block:'center'});
+      }
+    } else {
+      cards[i].scrollIntoView({block:'center'});
+    }
+    return;
+  }
   const list = visible(); if(!list.length) return;
   let i = list.findIndex(d => d.aweme_id === ST[tab].focus);
   i = i < 0 ? 0 : Math.min(list.length-1, Math.max(0, i + delta));
@@ -2123,30 +3066,77 @@ function move(delta){
   }
 }
 function focusFirst(){
+  // 全局快排 / 贯通视图：焦点落到当前已挂卡片里的第一条（不重建整表）；搜索态走原 visible()。
+  if (stackActive() || feedActive()){
+    const c = document.querySelector('#grid .card');
+    ST[tab].focus = c ? c.dataset.id : null;
+    return;
+  }
   const first = visible()[0];
   ST[tab].focus = first ? first.aweme_id : null;
 }
-function setTab(t, scroll=true){
-  flushSearchRender();
-  if (!DATA[t]) return;
-  if (t === tab){ if (scroll) window.scrollTo({top:0}); return; }   // 点当前标签 = 回到顶部
-  // 走之前把分类子标签的滚动位置记进它自己那套状态
-  if (tab === 'hot'){ const cur = CAT_ST[catKey]; if (cur) cur.sy = window.scrollY; }
-  ST[tab].sy = window.scrollY;          // 走之前记住这个标签滚到哪了
-  tab = t;
-  // 回到分类 tab：把 ST.hot 换回当前子分类那套状态
-  if (t === 'hot') ST.hot = CAT_ST[catKey] || {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0};
-  // 每个标签一套搜索词：切回来还在（原来切标签会把新标签的词清掉，来回切就丢了）
+function catState(k){
+  if (!CAT_ST[k]) CAT_ST[k] = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
+  return CAT_ST[k];
+}
+function saveScrollState(name, st){
+  if (!st) return;
+  st.sy = window.scrollY;
+  if (name === 'like' || name === 'fav' || name === 'hot')
+    st.feedAnchor = st.sy && feedActive() ? captureAnchor() : null;
+}
+function alignBatchToAnchor(name, st, key){
+  if (!st || !st.feedAnchor) return;
+  const id = st.feedAnchor.id, list = BATCHES[key || name] || [];
+  const has = b => !!(b && b.items.some(d => d.aweme_id === id));
+  if (!has(list[st.batch])){
+    const batch = list.findIndex(has);
+    if (batch >= 0) st.batch = batch;
+  }
+}
+function syncSearchInput(){
   document.getElementById('search').value = ST[tab].q;
   const c = document.getElementById('sclr'); if (c) c.hidden = !ST[tab].q;
+}
+function syncFocusForView(){
   const list = visible();
   if (!list.some(d => d.aweme_id === ST[tab].focus))
     ST[tab].focus = list.length ? list[0].aweme_id : null;
-  render();
-  if (scroll) window.scrollTo({top: ST[tab].sy || 0});   // 回到上次的位置，而不是每次都回顶
+}
+function setTab(t, scroll=true){
+  if (!DATA[t]) return;
+  if (t === tab){
+    // 点当前标签：旧行为（先渲染再回顶）保持不变
+    flushSearchRender();
+    if (scroll) window.scrollTo({top:0});
+    return;
+  }
+  // 换了标签：目标页自己只做一次提交；旧的「先重绘旧页」会白做一遍网格
+  beginNavFromSearch();
+  // 走之前把分类子标签的滚动位置记进它自己那套状态
+  if (tab === 'hot') ST.hot = catState(catKey);
+  saveScrollState(tab, ST[tab]);
+  tab = t;
+  // 回到分类 tab：把 ST.hot 换回当前子分类那套状态
+  if (t === 'hot') ST.hot = catState(catKey);
+  // 收藏夹 tab：在夹子里时 ST.clips 就是那个夹子的状态（同 ST.hot ↔ CAT_ST 的套路）
+  if (t === 'clips') ST.clips = ST[CLIP_ID] || ST.clips;
+  // 每个标签一套搜索词：切回来还在（原来切标签会把新标签的词清掉，来回切就丢了）
+  // 最近播放 / 收藏夹是本地派生数据：进去前按当前库重建一次（O(条目数)）
+  if (t === 'recent') rebuildRecent();
+  if (t === 'clips') rebuildClips();
+  syncSearchInput();
+  const restoreFeed = scroll && (t === 'fav' || t === 'like' || t === 'hot') && feedActive();
+  if (restoreFeed) alignBatchToAnchor(t, ST[t], viewKey());
+  syncFocusForView();
+  render(restoreFeed);
+  if (scroll && !restoreFeed) window.scrollTo({top: ST[tab].sy || 0});
 }
 function setBatch(i, scroll=true){
-  if (searching()) return;
+  if (tab === 'recent' || searching()) return;
+  const vk = viewKey();
+  if (!vk) return;   // 收藏夹总览没有批次
+  if (feedActive()){ feedGoTo(i, scroll); return; }
   cancelSearchRender();
   const n = BATCHES[viewKey()].length; if(!n) return;
   ST[tab].batch = Math.min(n-1, Math.max(0, i));
@@ -2165,6 +3155,47 @@ function jump(delta){ setBatch(ST[tab].batch + delta); }
 // 各自的批次/焦点/搜索词存在 CAT_ST[key]（切回来不丢，跟顶栏标签同一套路）。
 // 2026-11-14：这一行右侧加了「＋ 标签 / 规则」—— 标签能加能删，规则在面板里改（见 openCatRule）。
 function catIsBuiltin(k){ return !!(CAT_META[k] && CAT_META[k].builtin); }
+// 侧栏「分类」区（下半段）：跟顶栏 #catTabs 同一份 CAT_KEYS，各报各的数、各自高亮。
+// 点分类 = 进入筛选视图(tab=hot) 且切到那个子分类。功能不减，只是把入口从顶栏挪到侧栏。
+function gotoCat(k){
+  if (CAT_KEYS.indexOf(k) < 0) return;
+  if (tab === 'hot' && catKey === k){
+    const pending = searchRenderTimer !== null || !!navFromSearch;
+    beginNavFromSearch();
+    if (pending && !gridPointerActive) render();
+    const cur = catState(catKey);
+    cur.sy = 0; cur.feedAnchor = null;
+    window.scrollTo({top: 0});
+    return;
+  }
+  // 从别的标签或别的分类直接切到目标分类：只提交一次目标视图
+  switchCatKey(k);
+}
+let renderCatSidebarKey = null;   // 判重：tab + catKey + 分类清单 任一变化才重建
+let catMetaVer = 0;               // 分类元数据版本号：增/删/改名 时 +1，供侧栏与顶栏判重
+function bumpCatMetaVer(){ catMetaVer++; renderCategoryKey = ''; renderCatSidebarKey = null; }
+function paintCatSidebar(){
+  const box = document.getElementById('sidebarCatsInner');
+  if (!box) return;
+  const key = tab + '|' + catKey + '|' + CAT_KEYS.join(',') + '|' + catMetaVer;
+  if (key === renderCatSidebarKey) return;
+  renderCatSidebarKey = key;
+  box.innerHTML = '';
+  const n = t => (DATA[t] || []).length;
+  for (const k of CAT_KEYS){
+    const m = CAT_META[k] || {};
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cat-nav' + ((tab === 'hot' && k === catKey) ? ' on' : '');
+    b.dataset.catKey = k;
+    b.title = m.hint || ('分类规则：在顶栏「规则」里查看 / 修改');
+    b.innerHTML = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4v16M4.5 9h15M4.5 15h15"/></svg>' +
+      '<span class="cat-nav-label">' + esc(m.label || k) + '</span>' +
+      '<span class="cat-nav-n">' + n(k) + '</span>';
+    b.onclick = () => gotoCat(k);
+    box.appendChild(b);
+  }
+}
 function paintCatTabs(){
   const box = document.getElementById('catTabsInner');
   if (!box) return;
@@ -2197,21 +3228,37 @@ function paintCatTabs(){
   }
 }
 function switchCatKey(k){
-  flushSearchRender();
-  if (k === catKey || CAT_KEYS.indexOf(k) < 0) return;
-  // 走之前把当前子分类的滚动位置记进它自己那套状态
-  const cur = CAT_ST[catKey];
-  if (cur) cur.sy = window.scrollY;
+  if (CAT_KEYS.indexOf(k) < 0) return;
+  if (tab === 'hot'){
+    if (k === catKey) return;
+    // 换了子分类：目标页只做一次提交；旧的「先重绘旧页」是白做一遍网格
+    beginNavFromSearch();
+    // 走之前把当前子分类的滚动位置和锚点记进它自己那套状态
+    const cur = catState(catKey);
+    saveScrollState('hot', cur);
+    catKey = k;
+    // 把 ST.hot 整组换成新 key 那套（批次/焦点/搜索词各记各的，切回来不丢）
+    ST.hot = catState(k);
+    syncSearchInput();
+    const restoreFeed = feedActive();
+    if (restoreFeed) alignBatchToAnchor('hot', ST.hot, k);
+    syncFocusForView();
+    render(restoreFeed);
+    if (!restoreFeed) window.scrollTo({top: ST.hot.sy || 0});
+    return;
+  }
+  // 程序化从别的标签切分类：同样直接进入目标分类，别把旧标签的搜索框改坏
+  beginNavFromSearch();
+  saveScrollState(tab, ST[tab]);
   catKey = k;
-  // 把 ST.hot 整组换成新 key 那套（批次/焦点/搜索词各记各的，切回来不丢）
-  ST.hot = CAT_ST[k] || {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0};
-  document.getElementById('search').value = ST.hot.q;
-  const c = document.getElementById('sclr'); if (c) c.hidden = !ST.hot.q;
-  const list = visible();
-  if (!list.some(d => d.aweme_id === ST.hot.focus))
-    ST.hot.focus = list.length ? list[0].aweme_id : null;
-  render();
-  window.scrollTo({top: ST.hot.sy || 0});
+  ST.hot = catState(k);
+  tab = 'hot';
+  syncSearchInput();
+  const restoreFeed = feedActive();
+  if (restoreFeed) alignBatchToAnchor('hot', ST.hot, k);
+  syncFocusForView();
+  render(restoreFeed);
+  if (!restoreFeed) window.scrollTo({top: ST.hot.sy || 0});
 }
 
 // ════════════ 分类规则面板（2026-11-14）════════════
@@ -2363,7 +3410,7 @@ function saveCatRule(){
     const e = j.cat || body;
     if (crCreating) addCatLocal(e); else touchCatLocal(e);
     closeCatRule();
-    toast('规则已保存：' + (e.label || e.id) + '。正在重建，完成后自动刷新。', {ms: 15000});
+    toast('已保存「' + (e.label || e.id) + '」规则，重建后自动刷新。', {ms: 3500});
     render();
   }).catch(err => {
     crSetBusy(false);
@@ -2394,7 +3441,7 @@ function deleteCat(k, restore){
     else removeCatLocal(k);
     if (crKey === k) closeCatRule();
     toast((restore ? '已恢复内置规则：' : '标签已删除：') +
-          ((CAT_META[k] && CAT_META[k].label) || k) + '，正在重建…', {ms: 12000});
+          ((CAT_META[k] && CAT_META[k].label) || k), {ms: 3500});
   }).catch(err => toast(String(err && err.message) === 'offline'
     ? '服务未连接，请先播放一条视频再重试。'
     : ('操作失败：' + ((err && err.message) || '未知错误')), {}));
@@ -2410,14 +3457,14 @@ function addCatLocal(e){
   BATCHES[k] = BATCHES[k] || [];
   CAT_ST[k] = CAT_ST[k] || {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0};
   if (!ST.hot) ST.hot = CAT_ST[k];
-  renderCategoryKey = '';
+  bumpCatMetaVer();
   render(); paintCounts();
 }
 function touchCatLocal(e){
   const k = e.id;
   if (CAT_META[k]){ CAT_META[k].label = e.label || k; CAT_META[k].hint = e.hint || ''; }
   else CAT_META[k] = {label: e.label || k, hint: e.hint || '', count: 0, builtin: false};
-  renderCategoryKey = '';
+  bumpCatMetaVer();
   render(); paintCounts();
 }
 function removeCatLocal(k){
@@ -2430,7 +3477,7 @@ function removeCatLocal(k){
     ST.hot = CAT_ST[catKey] || {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0};
     document.getElementById('search').value = ST.hot.q;
   }
-  renderCategoryKey = '';
+  bumpCatMetaVer();
   render(); paintCounts();
 }
 document.getElementById('catRule').onclick = () => openCatRule(catKey);
@@ -2530,12 +3577,72 @@ function jumpQuarter(dir){
   if (i >= 0 && i < meta.length && i !== ST[tab].batch) setBatch(i);
 }
 let renderNavKey = '';
+// ═══ 右侧季度时间轴：一列短横线，年 → 季两级（不做月），与顶部胶囊/键盘共用 ST[tab].batch ═══
+// 高亮只靠 paintWhere → paintTimeline；不另起 getBoundingClientRect 判定（BR-0040）。
+let tlKey = '';
+function paintTimeline(){
+  const aside = document.getElementById('tlAxis');
+  if (!aside) return;
+  const vk = viewKey();
+  const batches = (vk && BATCHES[vk]) || [];
+  if (!vk || !batches.length){ aside.hidden = true; return; }
+  aside.hidden = false;
+  const cur = qParts((batches[ST[tab].batch] || {}).q || '');
+  const map = navIndex(vk);
+  const key = JSON.stringify([vk, cur.y, cur.qq, [...map.keys()].join(',')]);
+  const changed = key !== tlKey;
+  if (changed){
+    tlKey = key;
+    aside.innerHTML = '';
+    for (const [y, Y] of map){
+      const yn = document.createElement('div');
+      yn.className = 'tl-y';
+      const yb = document.createElement('button');
+      yb.type = 'button'; yb.className = 'tl-year'; yb.dataset.year = y;
+      yb.title = '展开 ' + y + ' 的季度横线';
+      yb.innerHTML = '<i></i><span>' + esc(y) + '</span>';
+      const qd = document.createElement('div');
+      qd.className = 'tl-qs';
+      for (const [qq, Q] of Y.qs){
+        const qb = document.createElement('button');
+        qb.type = 'button'; qb.className = 'tl-q';
+        qb.dataset.year = y; qb.dataset.qq = qq;
+        qb.title = (qq ? y + ' ' + qq : y + ' 全部') + ' 第一批（' + Q.total + ' 条）';
+        qb.innerHTML = '<i></i><span>' + (qq || '全部') + '</span>';
+        qb.addEventListener('click', () => setBatch(Q.first));   // 节点随 key 重建，不会重复绑定到旧节点
+        qd.append(qb);
+      }
+      yn.append(yb, qd);
+      aside.append(yn);
+    }
+  }
+  // 高亮：只标当前年 + 当前季，不自动展开（默认收起；用户按「展开后显示季度」）
+  // 判重 key 未变时只改 class，零重建。
+  aside.querySelectorAll('.tl-year.on, .tl-q.on').forEach(b => b.classList.remove('on'));
+  const yb = aside.querySelector('.tl-year[data-year="' + cur.y + '"]');
+  if (yb) yb.classList.add('on');
+  const qb = cur.qq ? aside.querySelector('.tl-q[data-year="' + cur.y + '"][data-qq="' + cur.qq + '"]') : null;
+  if (qb) qb.classList.add('on');
+}
+// 建元素 + 一个常驻点击委托（点年 = 展开/收起；季横线各自跳批）。热换不重绑。
+(function initTimeline(){
+  const aside = document.createElement('aside');
+  aside.id = 'tlAxis';
+  aside.className = 'nav-timeline';
+  aside.setAttribute('aria-label', '季度时间轴');
+  document.body.appendChild(aside);
+  aside.addEventListener('click', e => {
+    const yb = e.target.closest('.tl-year');
+    if (yb) yb.closest('.tl-y').classList.toggle('open');
+  });
+})();
 let renderCategoryKey = '';
-function render(){
+function render(restoreFeed=false){
   cancelSearchRender();
   document.body.dataset.tab = tab;
-  document.getElementById('viewTitle').textContent = ({fav:'收藏',hot:'筛选',like:'喜欢',bin:'回收',follow:'关注'})[tab] || LABEL[tab];
-  document.querySelectorAll('#tabs .tab').forEach(b => {
+  document.getElementById('viewTitle').textContent = ({fav:'收藏',hot:'筛选',like:'喜欢',bin:'回收',follow:'关注',recent:'观看历史',clips:'收藏夹'})[tab] || LABEL[tab];
+  paintRecentControls();
+  document.querySelectorAll('#librarySidebar .tab').forEach(b => {
     const on = b.dataset.tab === tab;
     b.classList.toggle('on', on);
     b.setAttribute('aria-pressed', String(on));
@@ -2548,16 +3655,36 @@ function render(){
   if (tab === 'hot' && renderCategoryKey !== categoryKey){
     paintCatTabs(); renderCategoryKey = categoryKey;
   }
-  const b = BATCHES[viewKey()][ST[tab].batch];
-  const filtering = searching();
+  // 侧栏「分类」区：跟顶栏分类行同一份 CAT_KEYS，切 tab/切分类时同步高亮（自带判重，未变化零成本）
+  paintCatSidebar();
+  paintClipFolderHead(tab === 'clips' ? clipFolder() : null);
   const duration = ST[tab].duration || 'all';
-  document.getElementById('durationLabel').textContent = duration === 'all' ? '时长' : '时长：' + DURATION_RANGES[duration];
+  librarySearchMenu?.paint();
   document.getElementById('durationClear').hidden = duration === 'all';
   document.querySelectorAll('#durationFilter button').forEach(button => {
     button.setAttribute('aria-pressed', String(button.dataset.duration === duration));
   });
+  // 四档快排（opt-in）：点了档且非搜索/作者态 → 走跨季度堆叠/全局平铺，跳过下面所有"单批"逻辑。
+  // sort=null（默认）时这段完全不跑 → 单批快路 + reconcileCards 原样，回归闸全绿。
+  if (ST[tab].sort && !searching() && !authorMode){
+    feedLeave(document.getElementById('grid'));
+    renderStacked(ST[tab].sort);
+    paintSortbar();
+    return;
+  }
+  paintSortbar();
+  const g = document.getElementById('grid');
+  // 默认贯通视图：按批次分段、下滑续挂；搜索 / 作者模式 / 空库仍走下面的原路径。
+  if (feedActive()){
+    renderFeed(restoreFeed);
+    return;
+  }
+  feedLeave(g);
+  const b = BATCHES[viewKey()][ST[tab].batch];
+  const filtering = searching();
   const q = ST[tab].q.trim(), matches = filtering ? hitAll(q) : null;
   const hits = visible(matches);
+  if (filtering && ST[tab].focus && !hits.some(d => d.aweme_id === ST[tab].focus)) ST[tab].focus = hits[0]?.aweme_id || null;
   const total = matches ? matches.length : 0;
   document.getElementById('where').innerHTML = filtering
     ? (total ? '筛选命中 <b>' + total + '</b> 条 · 第 <b>' + (ST[tab].spage+1) + ' / ' + Math.max(1, Math.ceil(total/SEARCH_CAP)) + '</b> 页（<i>' + esc(LABEL[tab]) + '</i> 全部批次）'
@@ -2585,23 +3712,30 @@ function render(){
   document.querySelectorAll('#posPop button').forEach(button => { button.disabled = filtering; });
   if (filtering) closePos();
 
-  const g = document.getElementById('grid');
   g.classList.remove('masonry');
+  // 走默认/单批路径时，确保没有残留的全局快排视图（搜索、换标签、点"还原"都会回到这里）。
+  // 清掉 .stack + 懒挂哨兵，避免搜索/换批结果被套进 stack 布局。
+  if (g.classList.contains('stack')){
+    g.classList.remove('stack');
+    if (stkObs){ stkObs.disconnect(); stkObs = null; }
+  }
   g.setAttribute('role', 'region');
   const summary = filtering
     ? LABEL[tab] + ' · 筛选命中 ' + total + ' 条 · 时长' + DURATION_RANGES[duration] + ' · 第 ' + (ST[tab].spage + 1) + ' 页'
-    : LABEL[tab] + ' · 第 ' + (ST[tab].batch + 1) + ' 批 · ' + hits.length + ' 条';
+    : LABEL[tab] + ' · ' + (tab === 'recent' ? (recentDay || '暂无记录') : '第 ' + (ST[tab].batch + 1) + ' 批') + ' · ' + hits.length + ' 条';
   if (g.getAttribute('aria-label') !== summary) g.setAttribute('aria-label', summary);
   const status = document.getElementById('searchStatus');
   if (status.textContent !== summary) status.textContent = summary;
   if (!hits.length){
     const message = filtering ? '没有匹配结果' +
-        '<em class="esub">试试其他关键词，或清除时长筛选。</em>' +
+        '<em class="esub">试试其他关键词，或打开「筛选」调整条件。</em>' +
         (q ? '<button class="ghost" id="eclr">清空搜索</button>' : '')
       : (BATCHES[viewKey()].length ? '此批次暂无作品'
          : (tab === 'bin' ? '回收站为空<em class="esub">播放时确认已删除或转私密的作品，会自动归档到这里。</em>'
             : (tab === 'hot' ? esc(CatLabel) + '暂无作品<em class="esub">点「规则」调整筛选条件，保存后自动重建。</em>'
-               : '暂无' + esc(LABEL[tab]) + '作品<em class="esub">点侧栏「更新库」同步作品。</em>')));
+               : (tab === 'recent' ? (personalAccount && !personalReady ? '个人数据尚未载入' : '暂无观看记录')
+                  : (tab === 'clips' ? '一条收藏夹还是空的<em class="esub">在别的标签里右键卡片，或播放器底下那颗收藏按钮，一下就收进来。</em>'
+                     : '暂无' + esc(LABEL[tab]) + '作品<em class="esub">点侧栏「更新库」同步作品。</em>')))));
     const emptyMessage = tab === 'follow' && !filtering && !DATA.follow.length
       ? (following.size ? '已关注作者暂时没有本地作品' : '还没有关注作者') +
         '<em class="esub">打开作品，在播放侧栏点「＋ 关注」即可添加。仅汇集本地收藏和喜欢，不获取新作品，也不同步抖音关注。</em>'
@@ -2619,31 +3753,69 @@ function render(){
 // Keep existing cards, decoded covers and focused controls when their data is unchanged.
 // Only the current grid is retained, so switching through the library cannot grow a DOM cache.
 const cardState = new WeakMap();
+function cardSignature(d){
+  const s = [!!d.dead, d.desc,d.author,d.author_uid,d.cover,d.tag,d.q,d.dur,d.publish,d.digg,
+             d.window,d.sources,following.has(authKey(d))];
+  const hit = d.hit;
+  if (Array.isArray(hit)) hit.forEach(t => s.push(t));
+  return s.join('\u241f');
+}
 function reconcileCards(g, hits, q){
   const active = g.contains(document.activeElement) ? document.activeElement : null;
   const activeCard = active && active.closest('.card');
   const activeIndex = activeCard ? Array.from(g.children).indexOf(activeCard) : -1;
   const previous = new Map(Array.from(g.children).filter(el => el.classList.contains('card')).map(el => [el.dataset.id, el]));
   const wanted = new Set(hits.map(d => d.aweme_id));
-  for (const child of Array.from(g.children)) if (!wanted.has(child.dataset.id)) child.remove();
-  let cursor = g.firstElementChild;
-  for (const d of hits){
-    let node = previous.get(d.aweme_id);
+  // Per-render field snapshot of each item (covers in-place field edits and the
+  // array-valued hit list without stringifying the whole card on every render).
+  const snap = new Map(hits.map(d => [d, cardSignature(d)]));
+  const isReusable = d => {
+    const node = previous.get(d.aweme_id);
     const state = node && cardState.get(node);
-    const signature = JSON.stringify([d.desc,d.author,d.author_uid,d.cover,d.tag,d.q,d.dur,d.publish,d.digg,d.hit,d.window,d.sources,following.has(authKey(d))]);
-    if (!state || state.item !== d || state.signature !== signature || state.q !== q || state.tab !== tab){
-      const t = document.createElement('template');
-      t.innerHTML = cardHTML(d, q);
-      const fresh = t.content.firstElementChild;
-      cardState.set(fresh, {item:d, signature, q, tab});
-      if (node && node.parentNode === g){
-        if (cursor === node) cursor = fresh;
-        node.replaceWith(fresh);
+    return !!(state && state.item === d && state.signature === snap.get(d) && state.q === q && state.tab === tab);
+  };
+  const reusedCount = hits.reduce((n, d) => n + (isReusable(d) ? 1 : 0), 0);
+  for (const child of Array.from(g.children)) if (!wanted.has(child.dataset.id)) child.remove();
+  let frag = null, fragNodes = [];
+  const createNew = d => {
+    if (!frag) frag = document.createDocumentFragment();
+    const t = document.createElement('template');
+    t.innerHTML = cardHTML(d, q);
+    const fresh = t.content.firstElementChild;
+    cardState.set(fresh, {item:d, signature:snap.get(d), q, tab});
+    frag.append(fresh); fragNodes.push(fresh);
+    return fresh;
+  };
+  if (reusedCount === 0){
+    // Fast path: nothing survives -> parse all cards in one detached template pass
+    // and commit the whole grid in a single DOM write instead of per-card
+    // create/replace/insert round trips.
+    hits.forEach(createNew);
+    g.replaceChildren(frag);
+  } else {
+    // Keyed diff: keep surviving nodes in place, parse + insert only the new ones.
+    let cursor = g.firstElementChild;
+    for (const d of hits){
+      let node;
+      if (isReusable(d)){
+        node = previous.get(d.aweme_id);
+        if (node !== cursor) g.insertBefore(node, cursor);
+      } else {
+        const prevNode = previous.get(d.aweme_id);
+        node = createNew(d);
+        if (prevNode && prevNode.parentNode === g){
+          if (cursor === prevNode) cursor = node;
+          prevNode.replaceWith(node);
+        }
+        if (node !== cursor) g.insertBefore(node, cursor);
       }
-      node = fresh;
+      cursor = node.nextElementSibling;
     }
-    if (node !== cursor) g.insertBefore(node, cursor);
-    cursor = node.nextElementSibling;
+  }
+  for (let i = 0; i < hits.length; i++){
+    const d = hits[i];
+    const node = g.children[i];
+    if (!node) continue;
     const focused = d.aweme_id === ST[tab].focus;
     if (node.classList.contains('focus') !== focused) node.classList.toggle('focus', focused);
   }
@@ -2655,11 +3827,551 @@ function reconcileCards(g, hits, q){
     if (control) control.focus({preventScroll:true});
   }
 }
-function cardHTML(d, q){
+// ═══════ 四档快排 · 跨季度堆叠（opt-in：ST[tab].sort；默认 null 时本段完全不跑，默认模型零变化）═══════
+// 最新/最早 = 全部季度按「新季/老季在上」堆叠，下滑用一条淡横线切进下一季度（section 间懒挂载）；
+// 最热/最长 = 跨全部季度全局平铺排序。content-visibility 让屏外 section 几乎零重排成本。
+// 触发条件严格：仅 非搜索 && 非作者模式 && 点了档 才进这里；否则 render() 走原来的单批快路（回归闸全绿）。
+const STK_CHUNK = 500;          // 一次挂一段的卡片数（首段≈当前一批密度；其余滚动到位再挂）
+let stkObs = null;             // 底部哨兵 IntersectionObserver（只挂"下滑进下一段"）
+function stackActive(){ return !!(ST[tab].sort) && !searching() && !authorMode; }
+function stackList(mode){
+  const vk = viewKey(), base = DATA[vk] || [];
+  if (mode === 'hot')  return base.slice().sort((a,b)=>(b.digg||0)-(a.digg||0));
+  if (mode === 'long') return base.slice().sort((a,b)=>(b.dur||0)-(a.dur||0));
+  // new/old：按季度标签分块（同宽 "YYYYQN" 直接字典序比，2026Q3>2026Q2>…，与批次表顺序无关）。
+  // 组内保持 DATA 原序（稳定排序：同季返回 0 不乱序）。未知季度一律垫底。
+  const desc = (mode !== 'old');   // 最新=新季在上(标签大者前置)；最早=老季在上(标签小者前置)
+  return base.slice().sort((a,b)=>{
+    const qa = String(a.q || ''), qb = String(b.q || '');
+    if (!qa && !qb) return 0;
+    if (!qa) return 1;                 // 未知季度垫底
+    if (!qb) return -1;
+    if (qa === qb) return 0;           // 同季保持原序（稳定）
+    return desc ? (qa < qb ? 1 : -1) : (qa < qb ? -1 : 1);
+  });
+}
+function stkSection(list, start, qmode){
+  // 建一段：季度切换处插一条"不太起眼的淡横线+季度标题"，其余都是 .card（复用 cardHTML）
+  const sec = document.createElement('div');
+  sec.className = 'qsec';
+  const frag = document.createDocumentFragment();
+  let prevQ = start > 0 ? (list[start-1].q || '未知') : null;
+  const end = Math.min(start + STK_CHUNK, list.length);
+  for (let i = start; i < end; i++){
+    const d = list[i], qq = d.q || '未知';
+    if (qmode && (prevQ === null || qq !== prevQ)){
+      const head = document.createElement('div');
+      head.className = 'qsec-head';
+      head.innerHTML = '<span class="qsec-ttl">' + esc(qq) + '</span><span class="qsec-bar" aria-hidden="true"></span>';
+      frag.appendChild(head);
+    }
+    const t = document.createElement('template');
+    t.innerHTML = cardHTML(d, '');
+    frag.appendChild(t.content.firstElementChild);
+    prevQ = qq;
+  }
+  sec.appendChild(frag);
+  return sec;
+}
+function renderStacked(mode){
+  const g = document.getElementById('grid');
+  const qmode = (mode === 'new' || mode === 'old');
+  const list = stackList(mode);
+  const total = list.length;
+  // 顶栏：全局视图下换批无意义（命中跨季，同搜索态逻辑）—— 批导航禁用
+  document.getElementById('where').innerHTML =
+    '<i>' + esc(LABEL[tab]) + '</i> · ' + SORT_LABEL[mode] + ' · 全部 <b>' + total + '</b> 条' +
+    (qmode ? ' · 下滑进下一季' : '');
+  const nb = document.getElementById('newer'), ob = document.getElementById('older');
+  nb.disabled = ob.disabled = true; nb.title = ob.title = '全局排序中，点「还原」可换批';
+  document.getElementById('posBtn').disabled = true;
+  if (document.getElementById('spager')) document.getElementById('spager').style.display = 'none';
+  g.classList.add('stack');
+  g.innerHTML = '';
+  if (!total){
+    g.innerHTML = '<div class="empty">' + esc(LABEL[tab]) + ' 暂无作品<em class="esub">点侧栏「更新库」同步作品。</em></div>';
+    g.dataset.empty = 1;
+    return;
+  }
+  const first = stkSection(list, 0, qmode);
+  first.classList.add('first');      // 首段冷启动不播"下滑淡入"，避免开屏闪一下
+  g.appendChild(first);
+  let mounted = Math.min(STK_CHUNK, total);
+  if (stkObs){ stkObs.disconnect(); stkObs = null; }
+  if (total > STK_CHUNK){
+    const sent = document.createElement('div'); sent.className = 'qsec-sentinel';
+    g.appendChild(sent);
+    stkObs = new IntersectionObserver(es => {
+      for (const e of es){ if (!e.isIntersecting) continue;
+        const sec = stkSection(list, mounted, qmode);
+        sec.classList.add('in');
+        g.insertBefore(sec, sent);
+        mounted += STK_CHUNK;
+        if (mounted >= total){ stkObs && stkObs.disconnect(); stkObs = null; }
+        break;
+      }
+    }, { rootMargin: '1400px 0px' });
+    stkObs.observe(sent);
+  }
+}
+// ═══════ 默认贯通视图：按批次分段，一直往下滑 ═══════
+// 每批一段（.bsec），段头一条下划线 + 「第 N / M 批 · 季度 · 条数」；季度换季时那条线加重。
+// 往下滚到接近底部就挂下一批，往回滚就补上一批；离视口很远的段卸掉并补回滚动位置，
+// 所以 DOM 不会随着一路下滑无限增长（性能计划 ④：不缓存所有批次的 DOM）。
+// 只在 非搜索 && 非作者模式 && 没点排序档 时启用；搜索/作者/快排仍走原来的路径。
+let feedKey = null;                 // 当前贯通视图的 viewKey；变了就整块重建
+let feedSecs = new Map();           // 批次下标 -> 段元素（没挂的不在表里）
+let feedItems = new WeakMap();      // 段元素 -> 填充时用的 items 数组（身份变了才重填）
+let feedRaf = 0;
+function feedActive(){
+  return tab !== 'recent' && !searching() && !authorMode && !ST[tab].sort
+    && (BATCHES[viewKey()] || []).some(b => b.items.length > 0);
+}
+// 离开贯通视图（搜索 / 作者模式 / 快排 / 空态）：摘掉类名和段表，下次进来整块重建。
+function feedLeave(g){
+  if (g) g.classList.remove('feed');
+  feedKey = null; feedSecs = new Map(); feedItems = new WeakMap();
+  const where = document.getElementById('where');
+  if (where) delete where.dataset.feed;
+}
+// 焦点 / J K 用：当前真正挂进 DOM 的卡片（贯通视图下跨段，不重建整表）
+function mountedCards(){ return Array.from(document.querySelectorAll('#grid .card')); }
+function feedLabel(k, b){
+  const n = BATCHES[viewKey()].length;
+  return '第 <b>' + (k + 1) + '</b> / ' + n + ' 批 · <i>' + esc(b.name || '') + '</i> · ' + b.items.length + ' 条';
+}
+// 段内按作品 ID 复用卡片节点：只换掉内容变了的那些，没变的卡和已解码的封面原地保留。
+function fillCards(host, hits, q, head){
+  const active = document.activeElement;
+  const activeCard = host.contains(active) && active.closest('.card');
+  const activeIndex = activeCard ? Array.from(host.children).indexOf(activeCard) : -1;
+  const previous = new Map(Array.from(host.querySelectorAll(':scope > .card')).map(el => [el.dataset.id, el]));
+  const wanted = new Set(hits.map(d => d.aweme_id));
+  const snap = new Map(hits.map(d => [d, cardSignature(d)]));
+  const reusable = d => {
+    const node = previous.get(d.aweme_id), state = node && cardState.get(node);
+    return !!(state && state.item === d && state.signature === snap.get(d) && state.q === q && state.tab === tab);
+  };
+  for (const child of Array.from(host.children)){
+    if (child !== head && child.classList.contains('card') && !wanted.has(child.dataset.id)) child.remove();
+  }
+  let cursor = head ? head.nextElementSibling : host.firstElementChild;
+  for (const d of hits){
+    let node;
+    if (reusable(d)) node = previous.get(d.aweme_id);
+    else {
+      const t = document.createElement('template');
+      t.innerHTML = cardHTML(d, q);
+      node = t.content.firstElementChild;
+      cardState.set(node, {item:d, signature:snap.get(d), q, tab});
+      const stale = previous.get(d.aweme_id);
+      if (stale && stale.parentNode === host){
+        if (cursor === stale) cursor = node;      // 顶替掉游标所在节点，别拿已脱离的节点当参考
+        stale.replaceWith(node);
+      }
+    }
+    if (node !== cursor) host.insertBefore(node, cursor);
+    cursor = node.nextElementSibling;
+  }
+  // 焦点所在的卡被换掉 / 移除时，落到相邻的卡上（和单批路径同一套回退）
+  if (activeCard && !active.isConnected){
+    const next = host.children[Math.min(activeIndex, host.children.length - 1)];
+    const target = next?.querySelector('.shot-play');
+    if (target) target.focus({preventScroll:true});
+  }
+}
+// 收藏、喜欢和分类一批可达数百条。保留轻量卡位供定位、锚点和键盘使用，只有视口附近
+// 的行创建按钮、文字和封面。行高由 CSS Grid 的等高行决定，不依赖固定像素。
+const feedWindows = new WeakMap();
+function showFeedCard(node){
+  if (!node || node.firstElementChild) return;
+  const state = cardState.get(node);
+  if (!state || state.tab !== tab) return;
+  node.innerHTML = cardHTML(state.item, '', true);
+  state.signature = cardSignature(state.item);
+  feedWindows.get(node.parentElement)?.live.add(node);
+}
+function fillFeedSlots(sec, items, head){
+  const active = document.activeElement;
+  const activeCard = sec.contains(active) && active.closest('.card');
+  const oldCards = Array.from(sec.children).filter(el => el.classList.contains('card'));
+  const activeIndex = activeCard ? oldCards.indexOf(activeCard) : -1;
+  const activeAction = activeCard ? active.dataset.action : '';
+  const old = new Map(Array.from(sec.children, el => [el.dataset.id, el]));
+  old.delete(undefined);
+  const live = new Set();
+  feedWindows.set(sec, {live});
+  let cursor = head.nextElementSibling;
+  for (const d of items){
+    const id = d.aweme_id;
+    let node = old.get(id);
+    old.delete(id);
+    if (!node){
+      node = document.createElement('div');
+      node.className = 'card';
+      node.dataset.id = id;
+    }
+    if (node !== cursor) sec.insertBefore(node, cursor);
+    cursor = node.nextElementSibling;
+    const prior = cardState.get(node);
+    const filled = node.firstElementChild;
+    if (filled && (!prior || prior.item !== d || prior.signature !== cardSignature(d))) node.replaceChildren();
+    if (!prior || prior.item !== d) cardState.set(node, {item:d, tab, q:''});
+    if (node.firstElementChild) live.add(node);
+    else if (filled || id === ST[tab].focus) showFeedCard(node);
+  }
+  for (const node of old.values()) node.remove();
+  // 被移出/替换的卡片带走了焦点：落到同位置的保留卡槽，保持键盘可继续操作。
+  if (activeCard && !active.isConnected){
+    const cards = Array.from(sec.children).filter(el => el.classList.contains('card'));
+    const same = activeCard.dataset.id ? cards.find(el => el.dataset.id === activeCard.dataset.id) : null;
+    const target = same || cards[Math.min(Math.max(0, activeIndex), cards.length - 1)];
+    if (target){
+      showFeedCard(target);
+      const equivalent = activeAction && target.querySelector('[data-action="' + activeAction + '"]');
+      const control = equivalent || target.querySelector('.shot-play');
+      if (control) control.focus({preventScroll:true});
+    }
+  }
+  // 始终保留一个真实样本供网格测高，包括滚到远处、改变列数时。
+  showFeedCard(head.nextElementSibling);
+}
+function updateFeedWindow(sec){
+  const win = feedWindows.get(sec);
+  if (!win || !sec.isConnected) return;
+  const slots = sec.children, first = slots[1];
+  const columns = Number(getComputedStyle(sec).getPropertyValue('--cols')) || 1;
+  const top = first.getBoundingClientRect().top;
+  const pitch = slots[1 + columns].getBoundingClientRect().top - top;
+  if (pitch <= 0) return;
+  const count = slots.length - 1;
+  const lo = Math.max(0, Math.floor(-top / pitch) - 2) * columns;
+  const hi = Math.min(count, (Math.ceil((innerHeight - top) / pitch) + 2) * columns);
+  if (lo === win.lo && hi === win.hi) return;
+  win.lo = lo; win.hi = hi;
+  const keep = new Set([first]);
+  for (let i = lo; i < hi; i++){
+    const node = slots[i + 1];
+    keep.add(node);
+    showFeedCard(node);
+  }
+  for (const node of win.live){
+    if (keep.has(node) || node.contains(document.activeElement) || node.dataset.id === ST[tab].focus) continue;
+    node.replaceChildren();
+    win.live.delete(node);
+  }
+}
+function feedFill(sec, k){
+  const batches = BATCHES[viewKey()];
+  const b = batches[k];
+  const head = sec.querySelector('.bsec-head');
+  head.innerHTML = '<span class="bsec-ttl">' + feedLabel(k, b) + '</span>';
+  // 换季标记跟着当前批次表走（不能只在挂载时算一次：批次表的季度可能后改）
+  const qstart = k > 0 && b.q !== batches[k - 1].q;
+  sec.classList.toggle('qstart', qstart);
+  feedItems.set(sec, b.items);
+  const windowed = (tab === 'like' || tab === 'fav' || tab === 'hot') && b.items.length > 24;
+  sec.classList.toggle('windowed', windowed);
+  if (windowed){
+    fillFeedSlots(sec, b.items, head);
+  } else {
+    feedWindows.delete(sec);
+    fillCards(sec, b.items, '', head);
+  }
+}
+// force：整页 render() 时对**已挂的段**也重跑一遍卡片比对。
+// 段内是按签名做 keyed diff 的，没变的卡和已解码封面原地保留；
+// 但原地改字段（author_uid、desc…）不会换掉 items 数组，不强制就刷不出来。
+function feedMount(g, lo, hi, force){
+  const batches = BATCHES[viewKey()];
+  // 批次表变短了（关注池重建、移出）：多余的段直接摘掉
+  for (const [k, sec] of [...feedSecs]) if (k >= batches.length){ sec.remove(); feedSecs.delete(k); }
+  for (let k = Math.max(0, lo); k <= Math.min(batches.length - 1, hi); k++){
+    if (feedSecs.has(k)) continue;
+    const sec = document.createElement('section');
+    sec.className = 'bsec' + (k > 0 && batches[k].q !== batches[k - 1].q ? ' qstart' : '');
+    sec.dataset.b = k;
+    const head = document.createElement('div');
+    head.className = 'bsec-head';
+    sec.append(head);
+    let ref = null;
+    for (const m of [...feedSecs.keys()].sort((a, b) => a - b)){ if (m > k){ ref = feedSecs.get(m); break; } }
+    g.insertBefore(sec, ref);
+    feedSecs.set(k, sec);
+  }
+  for (const [k, sec] of feedSecs){
+    if (force || feedItems.get(sec) !== batches[k].items) feedFill(sec, k);
+  }
+}
+// 卸掉离视口很远的段。用「锚点元素的位置差」补偿滚动，而不是用段高估算：
+// content-visibility 让屏外段只有占位高度，按它算会把画面滚歪。
+function feedUnmount(g){
+  const drop = [];
+  for (const [k, sec] of feedSecs){
+    const rect = sec.getBoundingClientRect();
+    if (rect.bottom < -1600 || rect.top > window.innerHeight + 1600) drop.push(k);
+  }
+  if (!drop.length) return;
+  const lowest = Math.max(...drop);
+  let anchor = null;
+  for (const k of [...feedSecs.keys()].sort((a, b) => a - b)){ if (k > lowest){ anchor = feedSecs.get(k); break; } }
+  const before = anchor ? anchor.getBoundingClientRect().top : null;
+  for (const k of drop){ feedSecs.get(k).remove(); feedSecs.delete(k); }
+  if (anchor){
+    const after = anchor.getBoundingClientRect().top;
+    if (after !== before) window.scrollTo({top: Math.max(0, window.scrollY + (after - before))});
+  }
+}
+// 往视口上方补挂段：插入会改变上方高度，按锚点位置差把滚动位置补回去，画面不跳。
+// 锚点取「原本最上面那段」：它一定在插入点之后，插完它只会整体下移，差值就是新增高度。
+function feedMountAbove(g, lo, hi){
+  const top = Math.min(...feedSecs.keys());
+  const anchor = feedSecs.get(top);
+  const before = anchor.getBoundingClientRect().top;
+  feedMount(g, lo, hi);
+  if (!anchor.isConnected) return;
+  const after = anchor.getBoundingClientRect().top;
+  if (after !== before) window.scrollTo({top: Math.max(0, window.scrollY + (after - before))});
+}
+function paintWhere(){
+  const batches = BATCHES[viewKey()] || [];
+  const where = document.getElementById('where');
+  // 时间轴 scroll-spy 只挂这一个汇聚点（render/feedSync/setBatch 都走 paintWhere，见 BR-0040）
+  paintTimeline();
+  if (!where || !batches.length) return;
+  const k = Math.min(batches.length - 1, Math.max(0, ST[tab].batch | 0));
+  const html = feedLabel(k, batches[k]);
+  if (where.dataset.feed !== html){ where.innerHTML = html; where.dataset.feed = html; }
+  // 位置弹层里的年 / 季 / 批高亮跟着当前段走
+  const navKey = JSON.stringify([viewKey(), k, batches.map(b => [b.q, b.part, b.parts, b.items.length])]);
+  if (renderNavKey !== navKey){ buildNav(); buildStrip(); renderNavKey = navKey; }
+  document.querySelectorAll('#posPop button').forEach(button => { button.disabled = false; });
+  const nb = document.getElementById('newer'), ob = document.getElementById('older');
+  nb.disabled = k === 0; ob.disabled = k >= batches.length - 1;
+  nb.title = '更新的一批（[）'; ob.title = '更早的一批（]）';
+  document.getElementById('posBtn').disabled = false;
+  const sp = document.getElementById('spager'); if (sp) sp.style.display = 'none';
+}
+// 按距离补挂 / 卸载段（不改「当前批」状态）。冻结期和正常同步都走这里。
+function feedKeep(g, batches, vh){
+  // 往上补：最上面那段还在视口下方时，说明上面有空缺（被卸掉过），补回去
+  for (let guard = 0; guard < 8; guard++){
+    const lo = Math.min(...feedSecs.keys());
+    if (lo === 0 || feedSecs.get(lo).getBoundingClientRect().top <= 0) break;
+    feedMountAbove(g, lo - 1, lo - 1);
+  }
+  // 往下补：最后那段还没到视口下方足够远，就续挂下一批
+  for (let guard = 0; guard < 8; guard++){
+    const hi = Math.max(...feedSecs.keys());
+    if (hi >= batches.length - 1 || feedSecs.get(hi).getBoundingClientRect().bottom > vh + 1600) break;
+    feedMount(g, hi + 1, hi + 1);
+  }
+  feedUnmount(g);
+  for (const sec of feedSecs.values()) updateFeedWindow(sec);
+}
+let feedPass = 0;
+let feedLock = 0;   // 跳转动画期间不挂载 / 卸载，避免和平滑滚动互相打架
+let feedHold = 0;   // 跳转后短暂冻结「当前批」判定，状态以跳转意图为准
+function feedSync(){
+  feedRaf = 0;
+  if (!feedActive()){ feedPass = 0; return; }
+  const g = document.getElementById('grid');
+  const batches = BATCHES[viewKey()];
+  const vh = window.innerHeight;
+  if (Date.now() < feedLock){ paintWhere(); return; }
+  if (!feedSecs.size){ feedMount(g, ST[tab].batch, ST[tab].batch); return; }
+  // 跳转后的头几帧不重算「当前批」：挂载 / 卸载会让上方高度变化，
+  // 拿过渡中的几何去判段会把状态覆盖回隔壁批（实测 setBatch(2) 落到 1）。
+  // 但挂载 / 卸载照常做（否则滚回顶部时上面是空的），按钮状态也要跟着当前段刷新。
+  if (Date.now() < feedHold){ feedKeep(g, batches, vh); paintWhere(); return; }
+  // 当前批 = 视口里第一条**可见**的段（段头已进入视口或段身占住视口上沿）。
+  // 不能只按「视口上沿落在哪一段」：批与批之间有间隙，滚到交界时上沿可能还在上一段的尾部。
+  // 阈值取吸顶栏下沿：段身越过顶栏才算"当前"
+  const barH = (document.getElementById('bar') || {getBoundingClientRect: () => ({height: 0})}).getBoundingClientRect().height;
+  const currentAt = () => {
+    for (const k of [...feedSecs.keys()].sort((a, b) => a - b)){
+      const rect = feedSecs.get(k).getBoundingClientRect();
+      if (rect.bottom > barH + 8) return k;
+    }
+    return ST[tab].batch;
+  };
+  feedKeep(g, batches, vh);
+  const cur = currentAt();
+  if (cur !== ST[tab].batch){ ST[tab].batch = cur; paintWhere(); }
+  // 挂载 / 卸载会改布局：再补一帧，让位置胶囊和滚动补偿读到稳定后的几何（有界，最多连跑 3 次）
+  if (feedPass < 3 && Date.now() >= feedLock){ feedPass++; feedRaf = requestAnimationFrame(feedSync); }
+}
+function feedOnScroll(){ if (feedRaf || !feedActive()) return; feedPass = 0; feedRaf = requestAnimationFrame(feedSync); }
+// 跳转目标批：先算出落点、一次性滚到位，再让同步逻辑接手。
+// 不用 smooth —— 平滑滚动要跨多帧，期间每帧的几何都在变，"当前是第几批"会算成中间那一批
+// （实测点 ‹ › 会落到隔壁批）。
+// 落点校准：卡片带 content-visibility，离屏时按占位高度算；滚过去后上方卡片的真实高度才生效，
+// 文档高度变了，落点就偏（实测点 ‹ › 偏了 504px）。有界重测几帧，直到目标段头稳定在吸顶栏下方。
+function feedSettle(sec, k, sticky){
+  let frames = 0;
+  const step = () => {
+    if (frames++ > 8 || ST[tab].batch !== k || !sec.isConnected) return;
+    const head = sec.querySelector('.bsec-head');
+    if (!head) return;
+    const want = Math.max(0, head.getBoundingClientRect().top + window.scrollY - sticky - 4);
+    if (Math.abs(want - window.scrollY) < 8) return;
+    window.scrollTo({top: want, behavior: 'auto'});
+    feedHold = Date.now() + 250;
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+function feedGoTo(i, scroll=true){
+  const batches = BATCHES[viewKey()];
+  if (!batches.length) return;
+  const k = Math.min(batches.length - 1, Math.max(0, i));
+  cancelSearchRender();
+  feedLock = 0;
+  const g = document.getElementById('grid');
+  feedMount(g, Math.max(0, k - 1), Math.min(batches.length - 1, k + 2));
+  const sec = feedSecs.get(k);
+  if (!sec) return;
+  feedHold = Date.now() + 250;
+  // 状态必须先落定：feedSettle 用 ST[tab].batch 校验"跳转是否还成立"，晚一步就会被当成过期
+  ST[tab].batch = k;
+  if (scroll){
+    // 落点 = 段头贴在吸顶栏正下方（段头要**看得见**，否则"第一条可见段"会算成上一批）。
+    const bar = document.getElementById('bar');
+    const sticky = bar ? bar.getBoundingClientRect().height : 0;
+    const head = sec.querySelector('.bsec-head');
+    void sec.offsetHeight;
+    const anchor = head.getBoundingClientRect().height > 0 ? head : (sec.querySelector('.card') || sec);
+    window.scrollTo({top: Math.max(0, anchor.getBoundingClientRect().top + window.scrollY - sticky - 4), behavior: 'auto'});
+    feedSettle(sec, k, sticky);
+  }
+  const first = sec.querySelector('.card');
+  if (first){ ST[tab].focus = first.dataset.id; paintFocus(); }
+  paintWhere();
+  // 过渡效果：目标段从下方轻轻滑入 + 闪一下底色（纯 CSS，不影响几何）
+  if (scroll){
+    sec.classList.remove('flash', 'arrive');
+    void sec.offsetWidth;
+    sec.classList.add('flash', 'arrive');
+  }
+  if (!feedRaf) feedRaf = requestAnimationFrame(feedSync);
+}
+function renderFeed(restoreFeed=false){
+  const g = document.getElementById('grid');
+  const batches = BATCHES[viewKey()];
+  // 从搜索/快排/空态回来：网格里没有段 → 整块重置
+  const rebuild = feedKey !== viewKey() || !g.querySelector(':scope > .bsec');
+  if (rebuild){
+    g.replaceChildren(); feedSecs = new Map(); feedItems = new WeakMap(); feedKey = viewKey();
+  }
+  g.classList.remove('masonry', 'stack');
+  g.classList.add('feed');
+  if (stkObs){ stkObs.disconnect(); stkObs = null; }
+  g.setAttribute('role', 'region');
+  delete g.dataset.empty;
+  const k = Math.min(batches.length - 1, Math.max(0, ST[tab].batch | 0));
+  ST[tab].batch = k;
+  feedMount(g, k, k, true);
+  // 从搜索/快排回来：段头对齐到吸顶栏下方，停在离开前那一批（否则回到顶批）
+  if (rebuild && restoreFeed){
+    // 标签返回只定位一次。feedSettle 专用于跳批，不能再把阅读位置推回段头。
+    const a = ST[tab].feedAnchor;
+    const sec = feedSecs.get(k);
+    if (a && sec.querySelector('[data-id="' + CSS.escape(a.id) + '"]')){
+      restoreAnchor(a);
+    } else if (window.scrollY || ST[tab].sy){
+      window.scrollTo({top:ST[tab].sy || 0, behavior:'instant'});
+    }
+    feedHold = 0;
+  } else if (rebuild){
+    const sec = feedSecs.get(k);
+    const bar = document.getElementById('bar');
+    if (sec){
+      const sticky = bar ? bar.getBoundingClientRect().height : 0;
+      void sec.offsetHeight;
+      const head = sec.querySelector('.bsec-head');
+      const anchor = head && head.getBoundingClientRect().height > 0 ? head : (sec.querySelector('.card') || sec);
+      window.scrollTo({top: Math.max(0, anchor.getBoundingClientRect().top + window.scrollY - sticky - 4), behavior: 'auto'});
+      feedSettle(sec, k, sticky);
+    }
+    feedHold = Date.now() + 250;
+  }
+  const summary = LABEL[tab] + ' · 第 ' + (k + 1) + ' / ' + batches.length + ' 批 · 下滑看下一批';
+  if (g.getAttribute('aria-label') !== summary) g.setAttribute('aria-label', summary);
+  const status = document.getElementById('searchStatus');
+  if (status.textContent !== summary) status.textContent = summary;
+  paintWhere();
+  paintFocus();
+  for (const sec of feedSecs.values()) updateFeedWindow(sec);
+  if (!feedRaf) feedRaf = requestAnimationFrame(feedSync);
+}
+window.addEventListener('scroll', feedOnScroll, {passive:true});
+window.addEventListener('resize', feedOnScroll, {passive:true});
+new ResizeObserver(feedOnScroll).observe(document.getElementById('grid'));
+function paintSortbar(){
+  const bar = document.getElementById('sortBar'); if (!bar) return;
+  const m = ST[tab].sort;
+  const off = searching() || !!authorMode;
+  bar.classList.toggle('off', off);
+  bar.querySelectorAll('.sortbtn[data-sort]').forEach(b => {
+    const v = b.dataset.sort;
+    b.classList.toggle('on', (v === m) || (v === '__reset' && m === null && !off));
+  });
+  const r = document.getElementById('sortReset'); if (r) r.hidden = off || m === null;
+}
+function setSort(m){
+  if (tab === 'recent' || searching() || authorMode) return;
+  ST[tab].sort = m;
+  if (m){
+    // 进全局排序：清掉时长/搜索词（排序的是全库），回到顶
+    if (ST[tab].duration !== 'all'){ ST[tab].duration='all'; ST[tab].spage=0; }
+    document.getElementById('search').value = '';
+    const c = document.getElementById('sclr'); if (c) c.hidden = true;
+    window.scrollTo({top:0});
+  }
+  render();
+  focusFirst();        // 进/出全局排序后，焦点落到对应视图的第一张卡（stack 走已挂卡片、默认走原 visible()）
+}
+(function initSortBar(){
+  // 旧生成页的 HTML shell 没有 #sortBar（refresh 只迁 JS/CSS、保留旧壳）→ 缺失就自建插入，
+  // 与侧栏分类区同一套路（动态建 DOM，不依赖 HTML 壳）。新壳已有则直接复用。
+  let bar = document.getElementById('sortBar');
+  if (!bar){
+    bar = document.createElement('div');
+    bar.className = 'sortbar'; bar.id = 'sortBar';
+    bar.setAttribute('role','group'); bar.setAttribute('aria-label','快速排序');
+    bar.innerHTML = '<span class="sortbar-lbl">排序</span>'
+      + '<button class="sortbtn" type="button" data-sort="new"  title="全部季度，新季在上，下滑进老季">最新</button>'
+      + '<button class="sortbtn" type="button" data-sort="old"  title="全部季度，老季在上，下滑进新季">最早</button>'
+      + '<button class="sortbtn" type="button" data-sort="hot"  title="跨全部季度按点赞热度从高到低">最热</button>'
+      + '<button class="sortbtn" type="button" data-sort="long" title="跨全部季度按时长从长到短">最长</button>'
+      + '<button class="sortbtn" type="button" data-sort="__reset" id="sortReset" title="回到默认（只看当前这批的原分类浏览）" hidden>还原</button>';
+    const anchor = document.querySelector('.duration-bar') || document.querySelector('nav.sub');
+    if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(bar, anchor);
+    else document.body.appendChild(bar);
+  }
+  placeWhere();
+  bar.addEventListener('click', e => {
+    const b = e.target.closest('.sortbtn'); if (!b) return;
+    setSort(b.dataset.sort === '__reset' ? null : b.dataset.sort);
+  });
+})();
+function cardHTML(d, q, contentsOnly=false){
   const id = esc(d.aweme_id), title = splitDesc(d.desc).text || '（无标题）';
+  // 失效条目（库已无 / 被回收）：灰卡占位 + 单条删除，不静默清理（用户已拍板）
+  if (d.dead){
+    const rm = tab === 'recent'
+      ? '<button type="button" class="ghost" data-action="recent-del" data-id="' + id + '" title="从观看历史删除">删除</button>'
+      : (tab === 'clips' ? '<button type="button" class="ghost" data-action="clip-item-del" data-vid="' + id + '" data-clip="' + esc(viewKey() || '') + '" title="从这个夹子移除">从夹子移除</button>' : '');
+    return '<div class="card dead" data-id="' + id + '">' +
+      '<div class="shot deadshot" aria-hidden="true"><span>已失效</span></div>' +
+      '<div class="body"><div class="desc dead-desc">已失效</div>' +
+      '<div class="meta dead-ops">' + rm + '</div></div></div>';
+  }
+  const historyDelete = tab === 'recent'
+    ? '<button type="button" class="ghost recent-delete" data-action="recent-del" data-id="' + id + '" aria-label="从观看历史删除：' + esc(title) + '">删除</button>' : '';
   const action = tab === 'bin' ? '去原页 ↗' : '播放';
   const img = '<img loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="" src="./covers/' + id + '.jpg">';
-  return '<div class="card" data-id="' + id + '">' +
+  return (contentsOnly ? '' : '<div class="card" data-id="' + id + '">') +
     '<div class="shot"><button type="button" class="shot-play" data-action="play" aria-label="' + esc(action + '：' + title) + '">' +
     img + '<span class="play-hint" aria-hidden="true">' + (tab === 'bin' ? action : '▶ 播放') + '</span></button>' +
     '<div class="cover-badges"><span class="q">' + esc(d.tag || d.q || '时间未知') + '</span>' +
@@ -2674,7 +4386,7 @@ function cardHTML(d, q){
     '<span class="likes">♥ ' + esc(String(d.digg ?? '-')) + '</span></div>' +
     (tab === 'hot' ? '<div class="hitrow">' + (d.hit || []).map(t => '<button type="button" data-q="' + esc(t) + '" title="只搜「' + esc(t) + '」">#' + esc(t) + '</button>').join('') + '</div>' : '') +
     '<div class="meta win" title="' + esc(LABEL[tab] + ' ' + (d.window || '') + (d.sources ? ' · 原' + d.sources : '')) + '">' +
-      esc(LABEL[tab]) + ' ' + esc(d.window) + (d.sources ? ' · 原' + esc(d.sources) : '') + '</div></div></div>';
+      esc(LABEL[tab]) + ' ' + esc(d.window) + (d.sources ? ' · 原' + esc(d.sources) : '') + '</div>' + historyDelete + (contentsOnly ? '</div>' : '</div></div>');
 }
 const gridEl = document.getElementById('grid');
 let gridPointerActive = false;
@@ -2712,14 +4424,33 @@ gridEl.addEventListener('click', e => {
   if (!card) return;
   const id = card.dataset.id;
   if (control.dataset.action === 'play') openVideo(id);
-  else if (control.dataset.action === 'author'){ openPlay(id); openAuthorMode(); }
+  else if (control.dataset.action === 'author'){
+    openPlay(id);
+    setPlayerHud(true); setPlayerMore(true);
+    openAuthorMode();
+  }
   else if (control.dataset.action === 'follow') toggleFollowing(control.dataset.uid);
   else if (control.dataset.action === 'exclude') excCard(id);
   else if (control.dataset.action === 'exclude-author'){
     const d = (IDX[viewKey()] || {})[id];
     if (tab === 'hot' && d) askExcludeAuthor(d.author, authKey(d));
   }
+  else if (control.dataset.action === 'recent-del') removeRecentEntry(id);
+  else if (control.dataset.action === 'clip-item-del') removeClipItem(control.dataset.vid, control.dataset.clip);
 });
+// 卡片右键：一下把这条放进／拿出「一条收藏夹」；失效卡片没有这个入口
+gridSafeContext();
+function gridSafeContext(){
+  const g = document.getElementById('grid');
+  g.addEventListener('contextmenu', e => {
+    const card = e.target.closest('#grid .card');
+    if (!card || card.classList.contains('dead') || card.classList.contains('clip-row')) return;
+    const vid = card.dataset.id;
+    if (!vid || !resolveRow(vid)) return;
+    e.preventDefault();
+    clipToggle(vid);
+  });
+}
 gridEl.addEventListener('focusin', e => {
   const card = e.target.closest('.card');
   if (card){ const old = ST[tab].focus; ST[tab].focus = card.dataset.id; paintFocus(old); }
@@ -2737,7 +4468,8 @@ function playbackSpace(e){
   if (!held && (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)) return;
   const path = e.composedPath();
   if (!held && path.some(el => el instanceof Element &&
-      (el.isContentEditable || el.matches('input,textarea,select,[role="textbox"],[role="slider"],#plcomments')))) return;
+      (el.isContentEditable || el.matches('input:not(#vtrack,#ctrack),textarea,select,[role="textbox"],[role="slider"]:not(#vtrack,#ctrack),#plcomments,#commentsToggle,.clip-pick') ||
+       el.matches('#playerMore button:not(#plclose,#plrot,#pllink),.player-rail button,#plhide,#imgbar button')))) return;
   e.preventDefault();
   e.stopImmediatePropagation();
   if (e.type === 'keyup' || held || e.repeat) return;
@@ -2750,17 +4482,34 @@ window.addEventListener('keydown', playbackSpace, true);
 window.addEventListener('keyup', playbackSpace, true);
 window.addEventListener('blur', () => { playSpaceDown = false; });
 
-// Direction keys are reserved for playback, even when another control has focus.
-// Text editing and system/IME combinations retain their native behavior.
+// Direction keys are reserved for playback in the play layer; in browse mode they
+// drive batch / quarter navigation. Text editing and system/IME combinations retain
+// their native behavior.
+let navArrowLast = 0;   // 长按节流：两次动作最小间隔 120ms（setBatch 幂等兑底）
 window.addEventListener('keydown', e => {
   if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
+  if (e.target instanceof Element && e.target.closest('dialog[open]')) return;
   if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
   if (e.composedPath().some(el => el instanceof Element &&
-      (el.isContentEditable || el.matches('textarea,[role="textbox"],input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"])')))) return;
+      (el.isContentEditable || el.matches('select,textarea,[role="textbox"],input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"])')))) return;
   if (['modal3','modal2','modal','catrule','set'].some(id => document.getElementById(id)?.classList.contains('on'))) return;
+  if (playBox.classList.contains('on') && e.target instanceof Element &&
+      e.target.closest('input,select,[role="slider"],#commentsToggle,#plcomments,.clip-pick,#playerMore')) return;
   e.preventDefault();
   e.stopImmediatePropagation();
-  if (!playBox.classList.contains('on')) return;
+  if (!playBox.classList.contains('on')){
+    // 浏览态：↑/↓ 换批，←/→ 换季（粒度只到季度）；到端不循环（setBatch 钳位 / jumpQuarter 端部 return）
+    if (searching()) return;
+    if (document.getElementById('posPop')?.classList.contains('on')) return;   // 位置弹层开着：交给它
+    const now = performance.now();
+    if (navArrowLast && now - navArrowLast < 120) return;
+    navArrowLast = now;
+    if (e.key === 'ArrowUp') jump(-1);
+    else if (e.key === 'ArrowDown') jump(1);
+    else if (e.key === 'ArrowLeft') jumpQuarter(-1);
+    else jumpQuarter(1);
+    return;
+  }
   if (e.key === 'ArrowLeft') stepPlay(-1);
   else if (e.key === 'ArrowRight') stepPlay(1);
   else setVolume(volLevel + (e.key === 'ArrowUp' ? .05 : -.05));
@@ -2771,12 +4520,19 @@ document.addEventListener('keydown', e => {
   if (e.key !== 'Tab') return;
   const dialog = ['modal3','modal2','modal','catrule','set','play'].map(id => document.getElementById(id)).find(el => el.classList.contains('on'));
   if (!dialog) return;
-  const controls = Array.from(dialog.querySelectorAll('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]'))
-    .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+  const wakingHud = dialog === playBox && playerHud && !playerHudVisible();
+  if (wakingHud) setPlayerHud(true);
+  const tabScope = dialog === playBox && playerHud ? playerHud : dialog;
+  const controls = Array.from(tabScope.querySelectorAll('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]'))
+    // tabindex="-1" 是「可点但不算停靠点」（比如提示胶囊的关闭键），别让它抢 Tab
+    .filter(el => el.tabIndex >= 0 && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
   if (!controls.length) return;
   const first = controls[0], last = controls[controls.length - 1], active = document.activeElement;
-  if (!dialog.contains(active) || (e.shiftKey ? active === first : active === last)){
+  if (wakingHud || !tabScope.contains(active) || active === playerViewport || (e.shiftKey ? active === first : active === last)){
     (e.shiftKey ? last : first).focus(); e.preventDefault();
+  } else if (tabScope === playerHud && !e.shiftKey && active.id === 'plmute') {
+    const volume = document.getElementById('vtrack');
+    if (controls.includes(volume)) { volume.focus(); e.preventDefault(); }
   }
 });
 document.addEventListener('keydown', e => {
@@ -2784,24 +4540,41 @@ document.addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;               // 浏览器和系统组合键不触发页面单键操作
   // F9：现场自诊（任何界面都能按）—— 黑屏时按一下，把这一刻的状态摊在屏幕上，顺便写进 play_log
   if (e.key === 'F9') { toggleDiag(); e.preventDefault(); return; }
-  if (playBox.classList.contains('on')) {          // 播放层开着：只认换条 / 全屏 / 关闭
+  if (playBox.classList.contains('on')) {
     const pk = e.key.toLowerCase();
-    // Comment controls and scrolling keep their native keys; Esc still closes playback.
-    if (e.target instanceof Element && e.target.closest('#plcomments') && e.key !== 'Escape') return;
-    if (e.key === 'Enter' && e.target.closest('button,a[href]')) return;
-    // 倍速菜单保留空格和 Esc；方向键已在捕获阶段统一处理。
-    if (e.target.id === 'plspeed') return;
+    const target = e.target;
+    if (!(target instanceof Element)) return;
     if (e.key === 'Escape') {
-      if (document.fullscreenElement) document.exitFullscreen();   // 先退全屏，别顺手把弹层也关了
-      else if (authorMode) exitAuthorMode();                        // 两级：先退作者模式，再关播放层
+      if (e.repeat) { e.preventDefault(); return; }
+      if (playBox.contains(document.fullscreenElement)) closePlay();
+      else if (clipPickEl && playBox.contains(clipPickEl)) closeClipPicker(true);
+      else if (authorMode) exitAuthorMode();
       else closePlay();
       e.preventDefault();
+      return;
     }
-    else if (pk === 'o' && e.shiftKey) { openDouyin(playId); e.preventDefault(); }   // Shift+O：去抖音原页
-    else if (pk === 'f') { toggleBig(); e.preventDefault(); }
-    else if (pk === 'l') { cycleMode(); e.preventDefault(); }   // 播完：顺序 / 循环
-    else if (pk === 'r') { cycleRot(); e.preventDefault(); }    // 旋转画面（横躺素材）
-    else if (pk === 'm') { toggleMute(); e.preventDefault(); }   // 静音开/关
+    if (target.isContentEditable || target.closest('input:not([type="range"]),textarea,select,[role="textbox"]')) return;
+    if (e.key === 'Enter' && target.closest('button,a[href]')) return;
+    if (pk === 'm' || pk === 'f'){
+      e.preventDefault();
+      if (e.repeat) return;
+      if (pk === 'f' && !e.shiftKey) toggleBig();
+      if (pk === 'm'){
+        if (e.shiftKey || !playerHud) toggleMute();
+        else setPlayerHud(!playerOperationMode);
+      }
+      return;
+    }
+    if (target.closest('#commentsToggle,#plcomments,.clip-pick')) return;
+    if (imgState && (pk === 'a' || pk === 'd') && !e.shiftKey && !e.defaultPrevented &&
+        !target.closest('dialog[open]')) {
+      imgStep(pk === 'a' ? -1 : 1);
+      e.preventDefault();
+      return;
+    }
+    if (pk === 'o' && e.shiftKey) { openDouyin(playId); e.preventDefault(); }
+    else if (pk === 'l') { cycleMode(); e.preventDefault(); }
+    else if (pk === 'r') { cycleRot(); e.preventDefault(); }
     else if (pk === 'j') { stepPlay(1); e.preventDefault(); }
     else if (pk === 'k') { stepPlay(-1); e.preventDefault(); }
     return;
@@ -2828,6 +4601,7 @@ document.addEventListener('keydown', e => {
     e.preventDefault();
     return;
   }
+  if (e.target.closest?.('#librarySearchPanel')) return;
   if (e.target.tagName === 'INPUT') {
     if (e.key === 'Escape') escSearch();
     return;
@@ -2849,6 +4623,8 @@ document.addEventListener('keydown', e => {
   else if (k === '3') { setTab('like'); }
   else if (k === '4') { setTab('bin'); }
   else if (k === '5') { setTab('follow'); }
+  else if (k === '6') { setTab('recent'); }
+  else if (k === '7') { setTab('clips'); }
   else if (k === ',' || k === '?') { openSet(); e.preventDefault(); }   // , 或 ? = 设置（快捷键 + 操作说明）
   else if (k === '/') { openSearchLine(); e.preventDefault(); }
   else if (e.key === 'PageUp' && searching()) {
@@ -2917,11 +4693,78 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => {
   const menu = document.getElementById('durationMenu');
-  if (e.key === 'Escape' && menu.open) { e.preventDefault(); e.stopImmediatePropagation(); menu.open = false; menu.querySelector('summary').focus(); }
+  if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && menu.open){
+    e.preventDefault(); e.stopImmediatePropagation(); menu.open = false;
+    menu.querySelector('summary').focus({preventScroll:true});
+  }
 }, true);
 const searchInput = document.getElementById('search');
+let librarySearchMenu;
+let searchHistoryPending = false;
+function rememberSearch(){
+  if (!searchHistoryPending) return;
+  searchHistoryPending = false;
+  librarySearchMenu?.remember(ST[tab].q);
+}
+document.addEventListener('DOMContentLoaded', () => {
+  librarySearchMenu = LibrarySearch.mount({
+    menu: document.getElementById('durationMenu'),
+    current: () => ({state:ST[tab], rows:DATA[viewKey()] || [],
+      durationLabel:ST[tab].duration !== 'all' ? DURATION_RANGES[ST[tab].duration] : ''}),
+    apply: setAdvancedSearch,
+    replay: value => {
+      openSearchLine();
+      searchInput.value = value;
+      searchInput.oninput({target:searchInput, isComposing:false});
+      searchHistoryPending = true; rememberSearch(); flushSearchRender();
+    },
+    historyKey: () => acctPref() + 'bridge.librarySearchHistory'
+  });
+  librarySearchMenu.paint();
+}, {once:true});
 let searchRenderTimer = null;
 let searchComposing = false;
+// A tab/cat/batch switch triggered from the search box will flush + render the
+// target view itself; rendering the leaving page first (the old blur behaviour)
+// is a second, throwaway DOM commit. Detect that intent on blur, let the switch
+// consume it, and fall back to a bounded timer for cancelled/empty-target cases.
+let navFromSearch = null;
+// When the user types in search and then clicks a tab / sub-cat button, the
+// blur event fires BEFORE the click handler. The old code flushed + rendered
+// the leaving page first (a second, throwaway DOM commit). Instead: detect
+// that focus is moving into #tabs / #catTabs, suspend the pending timer, and
+// let setTab / switchCatKey consume it. A 500 ms fallback re-arms if the
+// switch didn't actually happen (pointer cancelled, Tab key focus, etc.).
+function maybeDeferNavFromSearch(related){
+  if (searchRenderTimer === null) return false;
+  const control = related && related.closest
+    ? related.closest('button,input,select,textarea,a,summary,[role="button"]') : null;
+  if (control && control.closest('#tabs, #catTabs, #sidebarCatsInner')){
+    // Kill the 100 ms timer so it cannot paint the leaving page.
+    clearTimeout(searchRenderTimer);
+    searchRenderTimer = null;
+    // If the switch handler never runs (cancelled pointer, Tab focus, empty
+    // relatedTarget), a bounded fallback re-arms the pending render.
+    navFromSearch = {
+      from: viewKey(),
+      timer: setTimeout(function(){
+        const snap = navFromSearch; navFromSearch = null;
+        if (snap && snap.from === viewKey()) scheduleSearchRender();
+      }, 500)
+    };
+    return true;
+  }
+  return false;
+}
+function beginNavFromSearch(){
+  rememberSearch();
+  if (navFromSearch){
+    navFromSearch.consumed = true;
+    clearTimeout(navFromSearch.timer);
+    navFromSearch = null;
+  }
+  cancelSearchRender();
+}
 function cancelSearchRender(){
   if (searchRenderTimer !== null) clearTimeout(searchRenderTimer);
   searchRenderTimer = null;
@@ -2946,14 +4789,23 @@ searchInput.oninput = e => {
   if (e.isComposing || searchComposing) return;
   if (ST[tab].q === e.target.value && ST[tab].spage === 0) return;
   ST[tab].q = e.target.value; ST[tab].spage = 0; ST[tab].focus = null;
+  searchHistoryPending = true;
   invalidateFilterPlayback();
   document.getElementById('sclr').hidden = !e.target.value;
   cancelSearchRender();
   document.getElementById('grid').setAttribute('aria-busy', 'true');
   scheduleSearchRender();
 };
-searchInput.addEventListener('blur', flushSearchRender);
-searchInput.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && !searchComposing) flushSearchRender(); });
+searchInput.addEventListener('blur', e => {
+  if (!searchComposing) rememberSearch();
+  if (maybeDeferNavFromSearch(e.relatedTarget)) return; // switch will consume the pending render
+  flushSearchRender();
+});
+searchInput.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.isComposing || searchComposing) return;
+  rememberSearch();
+  flushSearchRender();
+});
 // 搜索框里的 ✕：一键清空（语义同 Esc），清完把焦点还给输入框
 document.getElementById('sclr').onclick = () => {
   const b = document.getElementById('search');
@@ -2979,7 +4831,7 @@ const updFullBtn = document.getElementById('updfull');
 const updBox = document.getElementById('updbox');
 const updLbl = document.getElementById('updlbl');
 const updT   = document.getElementById('updt');
-let updRunning = false, updStage = 0, started = 0, lastProbe = 0, updFull = false;
+let updRunning = false, updStage = 0, started = 0, lastProbe = 0, updFull = false, updErrorShown = false;
 
 // 跑更新时两个按钮一起禁掉（防连点由 update.ps1 那边兜底，这里只是别让手多点）
 function setSyncStatus(state, text){
@@ -3015,15 +4867,16 @@ modal2.onclick = e => { if (e.target === modal2) closeModal2(); };
 // 设置弹层（快捷键 + 操作说明）：顶栏「设置」、底栏「设置与说明」、逗号键三个入口；
 // Esc / ✕ / 点遮罩关闭。它和两个确认框共用同一个快捷键守卫（开着时别的键一律不响应）。
 const setBox = document.getElementById('set');
-// 外观主题：dark / light / auto（localStorage bridge.theme）。auto = 跟随系统。
+// 外观主题：dark / light / auto（跟随系统）。
 const THEME_KEY = 'bridge.theme';
 const themeSeg = document.getElementById('themeseg');
 const sysDark = () => { try { return matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) { return true; } };
 function readTheme(){
-  try { const v = localStorage.getItem(THEME_KEY); return v === 'light' || v === 'dark' || v === 'auto' ? v : 'dark'; }
+  try { const v = readPersonalSetting(THEME_KEY); return v === 'light' || v === 'dark' || v === 'auto' ? v : 'dark'; }
   catch (e) { return 'dark'; }
 }
 function applyTheme(choice, save){
+  if (save && !personalEditAllowed()) return;
   const mode = choice || 'auto';
   const dark = mode === 'auto' ? sysDark() : mode === 'dark';
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
@@ -3033,7 +4886,7 @@ function applyTheme(choice, save){
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
   if (save) {
-    try { localStorage.setItem(THEME_KEY, mode); } catch (e) {}
+    try { writePersonalSetting(THEME_KEY, mode); } catch (e) { toast('主题偏好未保存。'); }
   }
 }
 if (themeSeg) themeSeg.querySelectorAll('button').forEach(b => b.onclick = () => applyTheme(b.dataset.theme, true));
@@ -3042,6 +4895,26 @@ try {
   const mq = matchMedia('(prefers-color-scheme: dark)');
   if (mq.addEventListener) mq.addEventListener('change', () => { if (readTheme() === 'auto') applyTheme('auto', false); });
 } catch (e) {}
+// 顶栏日/夜快切按钮：dark↔light 直接切；若当前是 auto，先按系统当前态落到具体再切，避免"点了没反应"。
+(function initThemeToggle(){
+  const btn = document.getElementById('themeToggle');
+  if (!btn) return;
+  function syncIcon(){
+    const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    btn.title = dark ? '切换到日模式' : '切换到夜模式';
+  }
+  btn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');      // 实际生效态（dark/light）
+    applyTheme(cur === 'dark' ? 'light' : 'dark', true);
+    syncIcon();
+  });
+  syncIcon();
+  // applyTheme 由主题跟随/手动改动后也要同步 title；图标显隐交给 CSS 的 html[data-theme]
+  try {
+    const ob = new MutationObserver(syncIcon);
+    ob.observe(document.documentElement, {attributes:true, attributeFilter:['data-theme']});
+  } catch (e) {}
+})();
 // Existing generated pages retain their shell; migrate settings before indexing panes.
 (function simplifySettings(){
   setBox.querySelectorAll('.snav [data-pane="browse"], .snav [data-pane="play"], .snav [data-pane="lib"], .pane[data-pane="browse"], .pane[data-pane="play"], .pane[data-pane="lib"]').forEach(node => node.remove());
@@ -3058,6 +4931,82 @@ try {
   }
   setBox.querySelectorAll('.snav .sgroup').forEach(node => node.remove());
 })();
+function paintPersonalStatus(){
+  const status = document.getElementById('personalStatus');
+  if (!status) return;
+  status.textContent = personalError || personalActionLabel[personalAction] || (personalLoading ? '正在载入个人数据…' : '') ||
+    (personalDirty() ? '尚有更改待保存。' : '') || personalResult ||
+    (personalReady ? '' : '请从 Local Box 桌面入口使用备份和恢复。');
+  status.dataset.error = String(!!personalError);
+  const busy = !personalReady || !!personalAction || personalLoading || !personalOwner();
+  document.getElementById('personalBackup').disabled = busy;
+  const path = document.getElementById('personalPath');
+  path.disabled = busy;
+  document.getElementById('personalRestore').disabled = busy || !path.value.trim();
+  document.getElementById('personalRetry').hidden = !personalError || (!personalDirty() && personalReady);
+  document.getElementById('personalRetry').disabled = personalLoading || !!personalAction;
+}
+async function retryPersonal(){
+  if (personalLoading || personalAction) return;
+  if ((!personalReady || personalConflict) && !await loadPersonal()) return;
+  await flushPersonal();
+}
+async function runPersonalAction(action, path){
+  if (!personalEditAllowed()) return;
+  const restoring = action === 'restore';
+  if (restoring) saveWatchProgress(true);
+  personalError = '';
+  personalResult = '';
+  personalAction = action;
+  paintPersonalStatus();
+  try {
+    if (!await flushPersonal()) {
+      if (!personalError) personalFailure('请先保存更改', new Error('可在设置中点「重试」。'));
+      return;
+    }
+    if (restoring) personalCanMigrate = false;
+    const result = await personalRequest(action, restoring ? {path} : {});
+    if (restoring) {
+      if (!await loadPersonal()) return;
+      personalResult = '已恢复。' + (result.rebuildRequired ? ' 资料库文件有变化，重建后可查看。' : '') +
+        (result.backupPath ? '\n恢复前的备份：' + result.backupPath : '');
+    } else {
+      if (typeof result.path !== 'string' || !result.path) throw new Error('服务未返回备份路径。');
+      personalResult = '备份已保存：' + result.path;
+    }
+  } catch (error) {
+    // 请求中断时服务端可能已经开始恢复。下次写入前重新确认服务端状态。
+    const rejected = ['backup_not_found', 'invalid_backup_path', 'invalid_backup', 'backup_account_mismatch'].includes(error.code);
+    if (restoring && !rejected) personalReady = false;
+    personalFailure(restoring ? (rejected ? '恢复失败' : '无法确认恢复结果') : '备份失败', error);
+  } finally {
+    personalAction = '';
+    paintPersonalStatus();
+  }
+}
+function initPersonalSettings(){
+  if (!personalAccount) return;
+  const section = document.createElement('section');
+  section.className = 'sec';
+  section.innerHTML = '<h3>个人数据</h3><div class="personal-tools">' +
+    '<button type="button" id="personalBackup" class="ghost">创建备份</button>' +
+    '<input id="personalPath" type="text" placeholder="备份文件路径" aria-label="备份文件路径" spellcheck="false">' +
+    '<button type="button" id="personalRestore" class="ghost">恢复备份</button></div>' +
+    '<p id="personalStatus" role="status"></p><button type="button" id="personalRetry" class="ghost" hidden>重试</button>';
+  const pane = setBox.querySelector('.pane[data-pane="misc"]') || document.getElementById('account-panel');
+  pane.append(section);
+  const path = document.getElementById('personalPath');
+  path.oninput = paintPersonalStatus;
+  document.getElementById('personalBackup').onclick = () => runPersonalAction('backup');
+  document.getElementById('personalRestore').onclick = () => {
+    const value = path.value.trim().replace(/^"(.*)"$/, '$1');
+    if (!value) return;
+    ask3('恢复备份？', '此操作会用备份替换本账号的数据。', '恢复备份', () => runPersonalAction('restore', value));
+  };
+  document.getElementById('personalRetry').onclick = retryPersonal;
+  paintPersonalStatus();
+}
+initPersonalSettings();
 // 分区导航：一次只显示一页（.pane），打开设置时回到「显示」
 const setNav   = [...setBox.querySelectorAll('.snav [data-pane]')];
 const setPanes = [...setBox.querySelectorAll('.pane[data-pane]')];
@@ -3074,25 +5023,24 @@ function showPane(name){
   });
 }
 setNav.forEach(b => b.onclick = () => showPane(b.dataset.pane));
-// 展开 / 收起：把面板拉到接近全屏，偏好记在 localStorage(bridge.setwide)
+// 展开 / 收起：偏好随个人数据保留。
 const setSheet = setBox.querySelector('.sheet');
 const setExpand = document.getElementById('setexpand');
 const EXPAND_KEY = 'bridge.setwide';
 function setWide(on, save){
+  if (save && !personalEditAllowed()) return;
   setSheet.classList.toggle('wide', !!on);
   if (setExpand) {
     setExpand.setAttribute('aria-pressed', on ? 'true' : 'false');
     setExpand.classList.toggle('on', !!on);
   }
   if (save) {
-    try {
-      if (on) localStorage.setItem(EXPAND_KEY, '1');
-      else localStorage.removeItem(EXPAND_KEY);
-    } catch (e) {}
+    try { writePersonalSetting(EXPAND_KEY, on ? '1' : null); }
+    catch (e) { toast('设置窗口偏好未保存。'); }
   }
 }
 if (setExpand) setExpand.onclick = () => setWide(!setSheet.classList.contains('wide'), true);
-try { setWide(localStorage.getItem(EXPAND_KEY) === '1', false); } catch (e) {}
+try { setWide(readPersonalSetting(EXPAND_KEY) === '1', false); } catch (e) {}
 // 搜索设置：只过滤左栏（命中唯一一项时自动切过去），跟参考图的行为一致
 const setSearch = document.getElementById('setsearch');
 const setNone = document.getElementById('setnone');
@@ -3101,7 +5049,8 @@ function filterSetNav(){
   const q = (setSearch ? setSearch.value : '').trim().toLowerCase();
   let shown = 0;
   setNav.forEach(b => {
-    const hit = !q || (b.textContent || '').toLowerCase().includes(q);
+    const aliases = personalAccount && b.dataset.pane === 'misc' ? ' 个人数据 创建备份 恢复备份 迁移' : '';
+    const hit = !q || ((b.textContent || '') + aliases).toLowerCase().includes(q);
     b.hidden = !hit;
     if (hit) shown++;
   });
@@ -3137,27 +5086,25 @@ document.getElementById('setopen2').onclick = openSet;
 document.getElementById('setclose').onclick = e => { e.currentTarget.blur(); closeSet(); };
 setBox.onclick = e => { if (e.target === setBox) closeSet(); };
 // 每行几个视频（设置 → 显示）：写 body[data-cols]，CSS 用它在断点之后覆盖 --cols。
-// 选了就记进 localStorage（bridge.cols）—— 刷新、重建 Bridge.html、换标签页都还在；
-// 「默认」= 删掉这条记录并摘掉属性，回到按窗口宽度自适应。
+// 「默认」摘掉属性，回到按窗口宽度自适应。
 const COLS_KEY = 'bridge.cols';
 const COLS_OK = [4, 5, 6, 8];
 const colSeg = document.getElementById('colseg');
 function readCols(){
   try {
-    const n = parseInt(localStorage.getItem(COLS_KEY) || '', 10);
+    const n = parseInt(readPersonalSetting(COLS_KEY) || '', 10);
     return COLS_OK.indexOf(n) >= 0 ? n : 0;
   } catch (e) { return 0; }
 }
 function setCols(n, save){
+  if (save && !personalEditAllowed()) return;
   if (n) document.body.dataset.cols = String(n);
   else delete document.body.dataset.cols;
   if (colSeg) colSeg.querySelectorAll('button').forEach(b =>
     b.classList.toggle('on', (parseInt(b.dataset.cols, 10) || 0) === n));
   if (save) {
-    try {
-      if (n) localStorage.setItem(COLS_KEY, String(n));
-      else localStorage.removeItem(COLS_KEY);
-    } catch (e) {}
+    try { writePersonalSetting(COLS_KEY, n ? String(n) : null); }
+    catch (e) { toast('列数偏好未保存。'); }
   }
 }
 if (colSeg) colSeg.querySelectorAll('button').forEach(b =>
@@ -3172,21 +5119,91 @@ document.querySelectorAll('#iMode button').forEach(b => {
   b.onclick = () => setMode(b.dataset.mode);
 });
 document.getElementById('plclose').onclick = closePlay;
+if (playerHud){
+  document.getElementById('plhide').onclick = () => setPlayerHud(false);
+  playerMoreBtn.onclick = () => setPlayerMore(playerMore.hidden, true);
+  const favBtn = document.getElementById('plfavorite');
+  favBtn.onclick = () => {
+    if (!playId) return;
+    clipToggle(playId);
+    favBtn.classList.remove('fav-pop');
+    void favBtn.offsetWidth;
+    favBtn.classList.add('fav-pop');
+  };
+  favBtn.addEventListener('animationend', () => favBtn.classList.remove('fav-pop'));
+  const media = screenBox();
+  playBox.addEventListener('pointermove', () => {
+    if (!playerOperationMode) return;
+    if (!playerHudVisible()) showPlayerHud();
+    scheduleHudFade();
+  });
+  playBox.addEventListener('pointerdown', e => {
+    playerHud.removeAttribute('data-keyboard');
+    if (e.button === 0 && e.isPrimary && e.target.matches('#ctrack,#vtrack')) {
+      hudDrag = {pointerId:e.pointerId, target:e.target};
+      e.target.closest('#plvol')?.setAttribute('data-dragging', '');
+    }
+    scheduleHudFade();
+  }, true);
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    window.addEventListener(type, clearHudDrag, true);
+  }
+  window.addEventListener('blur', () => clearHudDrag());
+  window.addEventListener('keydown', () => {
+    if (!playBox.classList.contains('on')) return;
+    playerHud.setAttribute('data-keyboard', '');
+    scheduleHudFade();
+  }, true);
+  for (const type of ['focusin', 'focusout', 'pointerover', 'pointerout', 'click', 'change']) {
+    playerHud.addEventListener(type, () => queueMicrotask(scheduleHudFade));
+  }
+  for (const type of ['play', 'pause', 'ended', 'emptied']) {
+    media.addEventListener(type, scheduleHudFade, true);
+  }
+  const commentsToggle = document.getElementById('commentsToggle');
+  const panelObserver = new MutationObserver(scheduleHudFade);
+  panelObserver.observe(playerMoreBtn, {attributes:true, attributeFilter:['aria-expanded']});
+  if (commentsToggle) panelObserver.observe(commentsToggle, {attributes:true, attributeFilter:['aria-expanded']});
+  document.addEventListener('bridge:playchange', () => {
+    clearHudDrag();
+    if (playerOperationMode && !playerHudVisible()) hidePlayerHud(false);
+    scheduleHudFade();
+  });
+  media.addEventListener('pointerdown', () => {
+    if (!playerMore.hidden) setPlayerMore(false);
+    const comments = document.getElementById('commentsToggle');
+    if (comments?.getAttribute('aria-expanded') === 'true') comments.click();
+    focusPlayer();
+  });
+}
+// 播放面板里的「加入／移出 一条收藏夹」：和卡片右键同一个动作
+document.getElementById('plclips').onclick = () => { if (playId) clipToggle(playId); };
 // 图集翻页按钮：翻到头再点就换条；键盘 ←/→ 始终换条
 document.getElementById('imgprev').onclick = () => { if (!(imgState && imgStep(-1))) stepPlay(-1); };
 document.getElementById('imgnext').onclick = () => { if (!(imgState && imgStep(1))) stepPlay(1); };
-document.getElementById('cplay').onclick = () => { const v = curVideo(); if (v){ if (v.paused) v.play().catch(()=>{}); else v.pause(); } };
-document.getElementById('ctrack').onmousedown = startCtlSeek;
+document.getElementById('cplay').onclick = () => {
+  if (imgState) { imgToggleLive(); return; }
+  const v = curVideo(); if (v){ if (v.paused) startPlay(v, playId); else v.pause(); }
+};
+const playSeek = document.getElementById('ctrack');
+if (playSeek instanceof HTMLInputElement){
+  playSeek.oninput = () => {
+    const v = curVideo();
+    if (v && Number.isFinite(v.duration)) v.currentTime = Number(playSeek.value) / Number(playSeek.max) * v.duration;
+  };
+} else playSeek.onmousedown = startCtlSeek;
 document.getElementById('plmute').onclick = toggleMute;
 document.getElementById('plspeed').onchange = e => setPlaybackRate(e.target.value);
 document.getElementById('plprev').onclick = () => stepPlay(-1);
 document.getElementById('plnext').onclick = () => stepPlay(1);
-document.getElementById('vtrack').onmousedown = startVolSeek;
+const playVolume = document.getElementById('vtrack');
+if (playVolume instanceof HTMLInputElement) playVolume.oninput = () => setVolume(Number(playVolume.value) / 100);
+else playVolume.onmousedown = startVolSeek;
 paintVol();
 playBox.onclick = e => { if (e.target === playBox) closePlay(); };
 
 function startUpdate(uri, full){
-  updRunning = true; updStage = 0; started = Date.now(); updFull = !!full;
+  updRunning = true; updStage = 0; started = Date.now(); updFull = !!full; updErrorShown = false;
   setBusy(true);
   updLbl.className = 'lbl';
   updLbl.textContent = full ? '正在启动全量重扫…' : '正在启动更新…';
@@ -3196,18 +5213,32 @@ function startUpdate(uri, full){
   lastProbe = 0;                     // 立刻开始看进度（定时器那边会马上读一次）
 }
 
+let progressProbe = 0;
 function lookProgress(){
+  const probe = ++progressProbe;
   const img = new Image();
   img.onload = () => {
+    if (probe !== progressProbe) return;
     const n = (img.naturalWidth - 100) + (img.naturalHeight - 100) * 400;
     const stage = Math.floor(n / 20000), value = n % 20000;
     if (stage === 0) {                       // 0 = 空闲/收工
+      updErrorShown = false;
       // 刚点下去那几秒，隐藏进程还没写下第一条进度（wscript+pwsh 起腿要 1 秒上下），
       // 这时读到 0 不能当成「收工」—— 否则会闪一下「更新完成 · 没有新条目」、按钮还解禁。
-      if (updRunning && Date.now() - started > 4000) finishUpdate();
+      if (updRunning && (updStage > 0 || Date.now() - started > 4000)) finishUpdate();
       else if (!updRunning && !document.getElementById('syncToggle').title && !(window.BRIDGE_ACCOUNT && window.BRIDGE_ACCOUNT.managed)) setSyncStatus('ready', '就绪');
       return;
     }
+    if (stage === 5) {                      // 出错是终态：只结算一次，不能把页面永远卡在“更新中”
+      if (!updRunning && updErrorShown) return;
+      updErrorShown = true;
+      if (!updRunning) started = Date.now();
+      updRunning = true; updStage = 5;
+      showUpd();
+      finishUpdate();
+      return;
+    }
+    updErrorShown = false;
     if (!updRunning) {                       // 更新是从 cmd / 计划任务起的：页面也照样显示进度
       updRunning = true; started = Date.now();
       setBusy(true); showUpd();
@@ -3218,9 +5249,9 @@ function lookProgress(){
     updLbl.innerHTML = esc((updFull ? '全量 · ' : '') + s.t) +
                       (value ? ' · 已 <b>' + value + '</b>' + esc(s.s || '') : '');
     updT.textContent = clock(Date.now() - started);
-    if (s.bad) { setBusy(false); if (!(window.BRIDGE_ACCOUNT && window.BRIDGE_ACCOUNT.managed)) setSyncStatus('error', s.t); }               // 出错是终态：别把按钮卡死，用户可以再试一次
   };
   img.onerror = () => {
+    if (probe !== progressProbe) return;
     // 读不到 progress.png = 还没人写进度（没起来，或者已经收工）
     if (updRunning && updStage === 0 && Date.now() - started > 12000){
       updLbl.className = 'lbl bad';
@@ -3234,17 +5265,20 @@ function lookProgress(){
 function finishUpdate(){
   const failed = (updStage === 5);
   updRunning = false; updStage = 0;
+  updLbl.removeAttribute('title');
+  const roundStart = started;
   setBusy(false);
   updLbl.className = 'lbl' + (failed ? ' bad' : '');
   updLbl.textContent = failed ? '更新出错（看 douyin_data/update.log）' : '更新完成';
   updT.textContent = clock(Date.now() - started);
   if (!(window.BRIDGE_ACCOUNT && window.BRIDGE_ACCOUNT.managed)) setSyncStatus(failed ? 'error' : 'ready', failed ? '同步失败' : '同步完成');
   if (failed) { hideUpd(9000); return; }
-  // stamp 变了 = 真出新数据 → 立刻刷新，不等常规那 20 秒
+  // stamp 变了 = 真出新数据 → 不用等常规那 20 秒；但也不再把页面从脚下抽掉
   const img = new Image();
   img.onload = () => {
     const v = (img.naturalWidth - 100) + (img.naturalHeight - 100) * 400;
-    if (v > BUILD) { checkFresh(); return; }
+    if (updRunning || started !== roundStart) return;
+    if (v > dataBuild) { requestRefresh(v); hideUpd(0); return; }
     updLbl.textContent = '更新完成 · 没有新条目';
     hideUpd(6000);
   };
@@ -3275,12 +5309,16 @@ let toastTimer = 0;
 
 function paintCounts(){
   const n = t => (DATA[t] || []).length;
+  const setCount = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   // 顶栏「分类」的计数跟当前子分类走（每个子标签在 catTabs 行里各报各的数）
-  document.getElementById('n-fav').textContent = n('fav');
-  document.getElementById('n-hot').textContent = n(catKey);
-  document.getElementById('n-like').textContent = n('like');
-  document.getElementById('n-bin').textContent = n('bin');
-  document.getElementById('n-follow').textContent = n('follow');
+  // n-hot 在「筛选」移入侧栏分类区后不再作为库标签存在，统一走 setCount 容错
+  setCount('n-fav', n('fav'));
+  setCount('n-hot', n(catKey));
+  setCount('n-like', n('like'));
+  setCount('n-bin', n('bin'));
+  setCount('n-follow', n('follow'));
+  setCount('n-recent', recent.length);
+  setCount('n-clips', n('clips'));
   document.getElementById('sub').innerHTML =
     '收藏 <b>' + n('fav') + '</b> 条 · ' + esc((CAT_META[catKey] && CAT_META[catKey].label) || CatLabel) +
     ' <b>' + n(catKey) + '</b> 条 · 喜欢 <b>' +
@@ -3397,14 +5435,14 @@ function undoExclude(){
   if (!ids.length) return;
   const back = () => toast('撤销失败，移出记录可能仍保留。请稍后重试。', {});
   postExclude(ids, null, true, box.dataset.catKey).then(j => {
-    if (j && j.ok) { location.reload(); return; }   // 数据是构建时嵌进来的：撤销只能靠重载恢复
+    if (j && j.ok) { fullReload(); return; }        // 撤销要重新取数据：走带淡入的重载
     back();
   }, back);
 }
 function askRebuild(){
   hideToast();
   launchBridge('tiktokbridge:rebuild');          // 交给 Windows：隐藏窗口跑 douyin_lib.py
-  toast('正在重建本地库，完成后自动刷新。', {ms: 16000});
+  toast('已请求重建本地库。', {ms: 2500});
 }
 // 打开页面先问一次各分类的账本：构建之后又移出过、还没重建的，先把它们从页面上摘掉（刷新也不回来）
 function syncExcluded(){
@@ -3472,7 +5510,7 @@ function paintExcluded(){
       box.querySelectorAll('button[data-id]').forEach(b => b.onclick = () => {
         const back = () => toast('恢复未保存，请稍后重试。', {});
         postExclude([b.dataset.id], null, true, k).then(j2 => {
-          if (j2 && j2.ok) { location.reload(); return; }
+          if (j2 && j2.ok) { fullReload(); return; }
           back();
         }, back);
       });
@@ -3483,8 +5521,22 @@ function paintExcluded(){
     });
 }
 
+initRecentControls();
 rebuildFollowing();
+rebuildRecent();
+rebuildClips();
 paintCounts();
+if (personalAccount) {
+  loadPersonal().then(loaded => { if (loaded) flushPersonal(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { saveWatchProgress(true); flushPersonal(); }
+  });
+  window.addEventListener('beforeunload', event => {
+    if (!personalDirty() && (!personalAction || personalAction === 'switch')) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+}
 // 自动刷新：stamp.png 的宽高里藏着"库重建时刻"。更新库跑完之后这个文件会变，
 // 页面（不管开在哪个浏览器里）最多 20 秒后自己 reload —— 不用手点刷新，也不用弹新窗口。
 // 图片加载不受 file:// 的 CORS 限制，所以这是本地页面唯一能"读文件"的通道。
@@ -3522,31 +5574,301 @@ function restoreSpot(){
   const first = batches[ST[t].batch].items[0];
   ST[t].focus = first ? first.aweme_id : null;
   render();
+  // 贯通视图：只挂当前批时页面比刷新前矮，先把前后批补上再还原滚动位置
+  if (feedActive()){
+    const g = document.getElementById('grid');
+    feedMount(g, Math.max(0, ST[t].batch - 1), Math.min(batches.length - 1, ST[t].batch + 2));
+  }
   if (s.sy) requestAnimationFrame(() => window.scrollTo(0, s.sy | 0));
   return true;
 }
+// ═════════ 库更新：原地换数据，不整页重载 ═════════
+// 老做法是 stamp 一变就 location.reload()：整页重载要重新解析内嵌的十几 MB 数据、
+// 重建索引、再补前后批次，中间白闪一下又跳回原位置 —— 看着就是"突然卡一下"。
+// 现在构建时额外输出 Bridge-data.js（window.__BRIDGE_DATA）。stamp 变了只加载这个小脚本，
+// 把 DATA/IDX/BATCHES 就地换掉，再用已有的 keyed-diff 渲染当前批，滚动按可视区第一张卡补偿。
+// 只有页面代码（壳）本身变了才整页重载 —— 那种情况没办法，代码得重新执行。
+const SHELL_VER = (typeof __SHELL__ === 'string') ? __SHELL__ : '';   // 老页面没替换这个占位符就是 ''
+const DATA_JS_URL = './Bridge-data.js';
+let dataBuild = BUILD;          // 当前页面里装的是哪一版数据
+let pendingBuild = 0;           // 发现了但还没换上的新版本
+const IDLE_MS = 3500;           // 停手多久算「空闲」，可以悄悄换数据
+let lastAct = Date.now();
+['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(ev => {
+  window.addEventListener(ev, () => { lastAct = Date.now(); }, {passive: true, capture: true});
+});
+window.addEventListener('scroll', () => { lastAct = Date.now(); }, {passive: true, capture: true});
+
+// 用户正在做事吗？在做事就不动他的画面，只在右下角小胶囊里提示。
+function userBusy(){
+  if (document.getElementById('organizeDialog')?.open) return true;
+  if (playBox.classList.contains('on')) return true;        // 正在看视频
+  if (setBox.classList.contains('on')) return true;         // 正在看设置
+  if (updRunning) return true;                              // 更新还在跑
+  if (document.visibilityState === 'hidden') return false;  // 页面在后台：静默换
+  return Date.now() - lastAct < IDLE_MS;
+}
+
+let freshPill = null;
+function showPill(v){
+  if (!freshPill){
+    freshPill = document.createElement('button');
+    freshPill.type = 'button';
+    freshPill.className = 'fresh-pill';
+    freshPill.addEventListener('click', () => { hidePill(); applyPendingRefresh(); });
+    (playBox.classList.contains('on') ? playerViewport : document.body).append(freshPill);
+  }
+  if (freshPill.dataset.build !== String(v)){
+    freshPill.dataset.build = String(v);
+    freshPill.innerHTML = '<i class="dot"></i>库已更新 · 点这里载入';
+  }
+  freshPill.classList.add('on');
+}
+function hidePill(){ if (freshPill) freshPill.classList.remove('on'); }
+
+let applyTimer = 0;
+function requestRefresh(v){
+  if (!(v > dataBuild)) return;
+  pendingBuild = Math.max(pendingBuild || 0, v);
+  if (!userBusy()){ hidePill(); applyPendingRefresh(); return; }
+  showPill(pendingBuild);
+  clearTimeout(applyTimer);
+  applyTimer = setTimeout(waitForIdle, 1200);
+}
+function waitForIdle(){
+  if (!pendingBuild) return;
+  if (userBusy()){ applyTimer = setTimeout(waitForIdle, 1500); return; }
+  hidePill(); applyPendingRefresh();
+}
+
+let dataLoading = false;
+function applyPendingRefresh(){
+  const v = pendingBuild;
+  if (!(v > dataBuild) || dataLoading) return;
+  dataLoading = true;
+  const s = document.createElement('script');
+  s.src = DATA_JS_URL + '?v=' + v + '&t=' + Date.now();
+  s.onload = () => {
+    dataLoading = false;
+    const p = window.__BRIDGE_DATA;
+    try { s.remove(); } catch(e){}
+    if (!p || !(p.build > dataBuild)) { fullReload(); return; }        // 没读到新的：多半被缓存住了
+    if (SHELL_VER && p.shell && p.shell !== SHELL_VER) { fullReload(); return; }  // 页面代码也变了
+    try { applyPayload(p); } catch(e){ console.error(e); fullReload(); }
+  };
+  s.onerror = () => { dataLoading = false; fullReload(); };            // 旧库没有这个文件
+  document.head.appendChild(s);
+}
+
+async function fullReload(){
+  if (personalAccount && (personalAction || !await flushPersonal())) {
+    showPill(pendingBuild);
+    return;
+  }
+  const v = pendingBuild;
+  try {
+    if (v && +(sessionStorage.getItem(STAMP_TRY) || 0) === v){ staleNotice(); return; }
+    if (v) sessionStorage.setItem(STAMP_TRY, String(v));
+  } catch(e){}
+  saveSpot();
+  document.documentElement.classList.add('booting');   // 回来时等位置还原完再淡入，别先看到顶部
+  location.reload();
+}
+
+// 换数据前后，用「视口里第一张卡」当锚点，滚多少补多少。
+// 注意要跑 querySelectorAll：默认贯通视图把卡包在 .bsec 段里，不是 #grid 的直接子节点。
+function captureAnchor(){
+  const g = document.getElementById('grid');
+  if (!g) return null;
+  for (const c of g.querySelectorAll('.card')){
+    const r = c.getBoundingClientRect();
+    if (r.bottom > 8) return {id: c.dataset.id, top: r.top};
+  }
+  return null;
+}
+function restoreAnchor(a){
+  if (!a) return false;
+  const g = document.getElementById('grid');
+  const node = g?.querySelector('.card[data-id="' + CSS.escape(a.id) + '"]');
+  if (!node) return false;
+  const delta = node.getBoundingClientRect().top - a.top;
+  if (Math.abs(delta) > 1) window.scrollBy({top: delta, behavior:'instant'});
+  return true;
+}
+
+// 两条数据除了「同一个对象的引用」以外完全一样吗？（字段都是字符串/数字/null，
+// 分类里的 hit 是字符串数组）
+function sameRow(a, b){
+  if (a === b) return true;
+  const ak = Object.keys(a);
+  if (ak.length !== Object.keys(b).length) return false;
+  for (const k of ak){
+    const x = a[k], y = b[k];
+    if (x === y) continue;
+    if (Array.isArray(x) && Array.isArray(y) && x.length === y.length){
+      let same = true;
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]){ same = false; break; }
+      if (same) continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// 把新载荷装进当前页面：数据、索引、批次、分类全部就地替换。
+function applyPayload(p){
+  const anchor = captureAnchor();
+  const searchView = searching() ? viewKey() : null;
+  const searchBatchIds = searchView ? pool().map(d => d.aweme_id) : [];
+  const before = {fav: (DATA.fav || []).length, like: (DATA.like || []).length};
+  // 没变的条目沿用旧对象：段内 keyed-diff 是拿对象身份判断「这张卡能不能留着」的，
+  // 全都换成新对象等于整批重建，封面会重新解码，看着又要抖一下。
+  const prevById = {};
+  for (const k of Object.keys(DATA)) prevById[k] = new Map((DATA[k] || []).map(d => [d.aweme_id, d]));
+  const nextData = p.data || {};
+  for (const k of Object.keys(nextData)){
+    const prev = prevById[k];
+    if (!prev || !prev.size) continue;
+    nextData[k] = (nextData[k] || []).map(d => {
+      const old = prev.get(d.aweme_id);
+      return (old && sameRow(old, d)) ? old : d;
+    });
+  }
+  // 1) 分类元数据（内置分类的 builtin 标记也靠它）
+  for (const k of Object.keys(CAT_META)) delete CAT_META[k];
+  Object.assign(CAT_META, p.cats || {});
+  CAT_KEYS.length = 0;
+  for (const k of Object.keys(p.cats || {})) CAT_KEYS.push(k);
+  if (CAT_KEYS.indexOf(catKey) < 0) catKey = CAT_KEYS[0] || 'hot';
+  // 2) 数据本体
+  for (const k of Object.keys(DATA)) delete DATA[k];
+  Object.assign(DATA, p.data || {});
+  DATA.follow = DATA.follow || [];
+  // 3) 索引与批次：跟首屏那段同一套规则
+  for (const t of Object.keys(IDX)) delete IDX[t];
+  for (const t of Object.keys(BATCHES)) delete BATCHES[t];
+  for (const t of Object.keys(ROAMB)) delete ROAMB[t];
+  for (const t of Object.keys(ANYIDX)) delete ANYIDX[t];
+  for (const t of TABS.concat(CAT_KEYS)){
+    IDX[t] = {};
+    for (const d of (DATA[t] || [])) IDX[t][d.aweme_id] = d;
+    const meta = (p.batches && p.batches[t]) || [];
+    BATCHES[t] = meta.map(b => ({
+      name: b.name, q: b.q, part: b.part, parts: b.parts, count: b.count,
+      items: b.ids.map(i => IDX[t][i]).filter(Boolean)
+    }));
+  }
+  for (const t of ['like', 'fav']){
+    for (const d of (DATA[t] || [])) if (!ANYIDX[d.aweme_id]) ANYIDX[d.aweme_id] = d;
+  }
+  // 4) 重新套用这个会话里「移出」过的 —— 不然它们会随新数据复活
+  if (EXC.size){
+    for (const k of Object.keys(DATA)){
+      const rows = DATA[k];
+      if (!rows || !rows.length) continue;
+      let hit = false;
+      const kept = rows.filter(d => { if (EXC.has(d.aweme_id)){ hit = true; return false; } return true; });
+      if (!hit) continue;
+      DATA[k] = kept;
+      for (const id of EXC) if (IDX[k]) delete IDX[k][id];
+      if (BATCHES[k]) for (const b of BATCHES[k]) b.items = b.items.filter(d => !EXC.has(d.aweme_id));
+    }
+  }
+  // 5) 分类状态表
+  for (const k of Object.keys(CAT_ST)) if (CAT_KEYS.indexOf(k) < 0) delete CAT_ST[k];
+  for (const k of CAT_KEYS){
+    if (!CAT_ST[k]) CAT_ST[k] = {batch: 0, focus: null, q: '', duration: 'all', spage: 0, sy: 0, sort: null};
+  }
+  if (CAT_ST[catKey]) ST.hot = CAT_ST[catKey];
+  // 6) 贯通视图：段是按「批次下标」索引的。新库要是在最前面插了批次，下标会整体后移，
+  //    所以先按段里第一张卡认人，再把它挂回这张卡所在的新下标 —— 否则眼前这一屏会被换成
+  //    别的批次。段（和段内卡片）不重建，后面的 feedMount 只做段内 keyed-diff。
+  if (feedSecs && feedSecs.size && BATCHES[viewKey()]){
+    const list = BATCHES[viewKey()];
+    const indexOfId = new Map();
+    for (let i = 0; i < list.length; i++) for (const it of list[i].items) indexOfId.set(it.aweme_id, i);
+    const remapped = new Map();
+    let movedBatch = null;
+    const oldBatch = ST[tab].batch | 0;
+    for (const [k, sec] of [...feedSecs].sort((a, b) => a[0] - b[0])){
+      const c = sec.querySelector('.card');
+      const nk = c ? indexOfId.get(c.dataset.id) : undefined;
+      if (nk === undefined || remapped.has(nk)){ sec.remove(); continue; }   // 这一批没了：段也摘掉
+      remapped.set(nk, sec);
+      sec.dataset.b = nk;
+      if (k === oldBatch) movedBatch = nk;
+    }
+    feedSecs = remapped;
+    const g = document.getElementById('grid');
+    if (g){
+      const ordered = [...remapped.keys()].sort((a, b) => a - b).map(k => remapped.get(k));
+      const current = Array.from(g.children).filter(el => el.classList.contains('bsec'));
+      if (ordered.some((sec, i) => current[i] !== sec)) for (const sec of ordered) g.append(sec);
+    }
+    if (movedBatch !== null) ST[tab].batch = movedBatch;
+  }
+  // 7) 每个标签的批次/焦点收进新范围（新库可能少了几批）
+  for (const t of Object.keys(ST)){
+    const key = (t === 'hot') ? catKey : t;
+    const list = BATCHES[key] || [];
+    const st = ST[t];
+    st.batch = Math.min(Math.max(0, st.batch | 0), Math.max(0, list.length - 1));
+    if (st.focus && !(IDX[key] && IDX[key][st.focus])) st.focus = null;
+    if (!st.focus){
+      const b = list[st.batch];
+      const first = b && b.items[0];
+      st.focus = first ? first.aweme_id : null;
+    }
+  }
+  // 7) 缓存失效 + 重画（reconcileCards 会保住没变的卡和已解码的封面）
+  dataBuild = p.build | 0;
+  searchHitsCache = null;
+  renderNavKey = ''; renderCategoryKey = '';
+  feedItems = new WeakMap();   // 已挂的段重新比对一遍
+  if (feedKey && !BATCHES[feedKey]){ feedKey = null; feedSecs = new Map(); }
+  catMetaVer++;
+  rebuildFollowing();
+  rebuildRecent();
+  rebuildClips();   // 用户自建数据按 id 重定位到新 IDX/ANYIDX，失效 vid 留灰卡（BR-0042）
+  if (searchView && searchView === viewKey() && searching()){
+    const priorBatch = new Set(searchBatchIds);
+    const batch = (BATCHES[searchView] || []).findIndex(b => b.items.some(d => priorBatch.has(d.aweme_id)));
+    if (batch >= 0) ST[tab].batch = batch;
+    if (anchor){
+      const index = hitAll(ST[tab].q).findIndex(d => d.aweme_id === anchor.id);
+      if (index >= 0) ST[tab].spage = Math.floor(index / SEARCH_CAP);
+    }
+  }
+  paintCounts();
+  render();
+  if (searching()) invalidateFilterPlayback();
+  document.dispatchEvent(new Event('bridge:library-updated'));
+  requestAnimationFrame(() => restoreAnchor(anchor));   // 等布局落定再补偿，避免先跳一下
+  if (pendingBuild && !(pendingBuild > dataBuild)) pendingBuild = 0;
+  hidePill();
+  hideUpd(0);
+  const added = ((DATA.fav || []).length - before.fav) + ((DATA.like || []).length - before.like);
+  if (added > 0) toast('已载入 ' + added + ' 条新内容', {ms: 4000});
+  else if (added < 0) toast('库已更新 · 少了 ' + (-added) + ' 条', {ms: 4000});
+  else toast('库已更新', {ms: 3000});
+  try { sessionStorage.removeItem(STAMP_TRY); } catch(e){}
+}
+
 function staleNotice(){
   if (staleShown) return;
   staleShown = true;
   toast('仍在显示旧版本，请按 Ctrl+F5 刷新。', {ms: 30000});
 }
 function checkFresh(){
-  if (document.visibilityState !== 'visible') return;
-  if (playBox.classList.contains('on')) return;   // 正在看视频：别把页面从脚下刷掉（关掉后下一个 tick 会补刷）
-  if (setBox.classList.contains('on')) return;    // 正在看设置：同上，别把在读的说明刷掉
+  if (pendingBuild){ waitForIdle(); return; }       // 已经知道有新版，先处理它
   const img = new Image();
   img.onload = () => {
     const v = (img.naturalWidth - 100) + (img.naturalHeight - 100) * 400;
-    if (!(v > BUILD)) {                             // 已经是新的：把"刷过"的记号清掉
+    if (!(v > dataBuild)) {                          // 已经是新的：把"刷过"的记号清掉
       try { sessionStorage.removeItem(STAMP_TRY); } catch(e){}
       return;
     }
-    let tried = 0;
-    try { tried = +(sessionStorage.getItem(STAMP_TRY) || 0); } catch(e){}
-    if (tried === v) { staleNotice(); return; }      // 为这一版刷过了还是旧页 = 缓存，别死循环
-    try { sessionStorage.setItem(STAMP_TRY, String(v)); } catch(e){}
-    saveSpot();
-    location.reload();
+    requestRefresh(v);                               // 忙就只提示，闲下来再换
   };
   img.src = './stamp.png?t=' + Date.now();
 }
@@ -3556,4 +5878,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 if (!restoreSpot()) { focusFirst(); render(); }   // 刚被"重建后自动刷新"顶掉的话，回到原来的批次/位置
+// 换数据失败、只能整页重载时，页面会先戴一顶 booting 帽子（半透明），
+// 等位置还原完再淡入 —— 不然会先看到顶部，再"啪"地跳到原来的批次。
+requestAnimationFrame(() => document.documentElement.classList.remove('booting'));
 syncExcluded();       // 问一次「移出」账本（服务在就顺手把构建后新移出的摘掉）

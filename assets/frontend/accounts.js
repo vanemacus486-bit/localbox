@@ -72,8 +72,16 @@ function initAccounts(){
   function guideAccount(){const task=snapshot&&snapshot.task||{};return task.state==='duplicate'?task.existing:(task.account||config.id);}
   function navigate(){if(window.chrome&&chrome.webview)chrome.webview.postMessage({bridgeAccounts:'reload'});else location.reload();}
   async function act(path,body={}){
-    if(pending)return;pending=true;errorMessage='';
+    if(pending)return;
+    const switching=path==='/accounts/switch'&&personalAccount;
+    if(switching&&personalAction){toast('请等待个人数据操作完成。');return;}
+    pending=true;errorMessage='';
     try{
+      if(switching){
+        saveWatchProgress(true);
+        personalAction='switch';paintPersonalStatus();
+        if(!await flushPersonal())throw new Error('个人数据还有更改待保存，请在设置中重试后切换账号。');
+      }
       const result=await api(path,body);
       if(path==='/accounts/sync')requestedSync=result.task && result.task.id;
       paint(result);
@@ -83,7 +91,10 @@ function initAccounts(){
       errorMessage=error.message;message(errorMessage,'failed');setSyncStatus('error',errorMessage);
       if(get('account-guide').hidden)toast(errorMessage,{ms:10000});
     }
-    finally{pending=false;}
+    finally{
+      if(switching){personalAction='';paintPersonalStatus();}
+      pending=false;
+    }
   }
   function paint(state){
     snapshot=state;

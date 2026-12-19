@@ -514,12 +514,14 @@ def progress(manager, aid):
             continue
         state = _state(detail.get('state')) or ('complete' if stage == 'complete' else
                                                 'failed' if stage == 'error' else 'running')
-        # Stale legacy stage 0 cannot hide the current worker's meaningful stage.
-        if stage == 'complete' and task_state in ('running', 'cancelling'):
+        # A completed marker from an earlier round cannot hide current running/failed work.
+        if stage == 'complete' and task_state and task_state != 'complete':
             continue
         state = task_state or state
-        if task.get('kind') in ('login', 'rebuild', 'check') and index != 0:
+        if task.get('kind') in ('login', 'check') and index != 0:
             continue  # an earlier sync cannot label unrelated Manager work
+        if task.get('kind') == 'rebuild' and index == 2:
+            continue  # rebuild has its own progress channel; never reuse account-sync
         message = STAGE_LABELS[stage]
         if state == 'cancelling':
             message = '正在取消同步'

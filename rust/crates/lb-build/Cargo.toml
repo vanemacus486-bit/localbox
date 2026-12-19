@@ -1,0 +1,19 @@
+[package]
+name = "lb-build"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lb-core = { path = "../lb-core" }
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+hex.workspace = true
+sha2.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
+url.workspace = true
+reqwest.workspace = true
+lb-data = { path = "../lb-data" }
+chrono.workspace = true

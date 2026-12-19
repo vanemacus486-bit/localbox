@@ -86,7 +86,7 @@ class LocalBoundary:
             self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Access-Control-Max-Age", "600")
 
-    def _payload(self):
+    def _payload(self, max_body=MAX_BODY):
         """Bound framing before reading; malformed/incomplete bodies fail closed."""
         sizes = self.headers.get_all("Content-Length", [])
         if self.headers.get("Transfer-Encoding") or len(sizes) != 1:
@@ -94,7 +94,7 @@ class LocalBoundary:
         if not sizes[0].isascii() or not sizes[0].isdigit():
             raise ValueError("invalid content length")
         size = int(sizes[0])
-        if size > MAX_BODY:
+        if size > max_body:
             raise OverflowError("body too large")
         raw = self.rfile.read(size)
         if len(raw) != size:

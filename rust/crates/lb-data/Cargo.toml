@@ -1,0 +1,15 @@
+[package]
+name = "lb-data"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+lb-core = { path = "../lb-core" }
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+chrono.workspace = true

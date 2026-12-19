@@ -118,6 +118,8 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
             return self._exclude(payload)
         if u.path == "/cats":
             return self._cats_save(payload)
+        if u.path == "/cats/preview":
+            return self._cats_preview(payload)
         if u.path == "/cats/delete":
             return self._cats_delete(payload)
         if u.path == "/cats/rebuild":
@@ -155,13 +157,16 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
         undo = str(payload.get("undo") or "").lower() in ("1", "true", "yes")
         try:
             import bridge_exclude as bx
-            n = 0
-            for aid in ids:
-                if undo:
-                    n = bx.remove(aid, tab)
-                else:
-                    n = bx.add(aid, str(payload.get("author") or ""),
-                               str(payload.get("desc") or ""), tab)
+            from bridge_paths import local_call
+            author = str(payload.get('author') or '')
+            desc = str(payload.get('desc') or '')
+            n = None
+            if bx.EXCLUDE == DATA / 'exclude.json':
+                n = local_call('exclude', dict(ids=ids, tab=tab, author=author, desc=desc, undo=undo),
+                               base=DATA.parent)
+            if n is None:
+                for aid in ids:
+                    n = bx.remove(aid, tab) if undo else bx.add(aid, author, desc, tab)
             log("移出", "撤销" if undo else "+{}".format(len(ids)),
                 ids[0] if len(ids) == 1 else "(共{}条)".format(len(ids)), "账本", n)
             return self._send({"ok": True, "n": n, "count": len(ids)})
@@ -185,6 +190,18 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
         except Exception as e:
             log("分类规则保存失败", str(payload.get("id"))[:40], str(e)[:140])
             return self._send({"ok": False, "err": str(e)[:160]}, 400)
+
+    def _cats_preview(self, payload):
+        if payload.get("account") != ACCOUNT:
+            return self._send({"ok": False, "err": "此服务与页面的账号不一致"}, 409)
+        try:
+            import bridge_categories as bc
+            result = bc.preview(payload)
+            return self._send({"ok": True, "account": ACCOUNT, **result})
+        except ValueError as e:
+            return self._send({"ok": False, "err": str(e)[:160]}, 400)
+        except Exception:
+            return self._send({"ok": False, "err": "本地库读取失败"}, 500)
 
     def _cats_delete(self, payload):
         """删一条分类。内置分类删掉 = 回到代码里的内置规则（不是"删掉这一栏"）。"""
